@@ -6,6 +6,10 @@
 
 pub use russh;
 
+mod files;
+mod scp;
+pub use files::{basename, join, parent, EntryKind, FileEvent, FileReq, Job, RemoteEntry};
+
 use anyhow::{anyhow, bail, Context, Result};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -52,6 +56,8 @@ pub struct ConnectSpec {
 pub enum Cmd {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
+    /// File browser / transfer request (opens SFTP on first use).
+    Files(FileReq),
     Close,
 }
 
@@ -71,6 +77,7 @@ pub enum Event {
     Prompt { title: String, instructions: String, fields: Vec<PromptField>, reply: oneshot::Sender<Option<Vec<String>>> },
     /// First connection to this host: accept and remember its key?
     HostKeyUnknown { host: String, fingerprint: String, reply: oneshot::Sender<bool> },
+    Files(FileEvent),
     Closed { error: Option<String> },
 }
 
@@ -202,6 +209,8 @@ async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emi
     ev.status(format!("Authenticating as {user}…"));
     authenticate(&mut handle, &user, key, spec.password.clone(), ev).await?;
     ev.send(Event::Connected { user: user.clone() });
+    let handle = Arc::new(handle);
+    let mut files_tx: Option<mpsc::UnboundedSender<FileReq>> = None;
 
     let mut ch = handle.channel_open_session().await?;
     ch.request_pty(false, "xterm-256color", spec.cols.into(), spec.rows.into(), 0, 0, &[]).await?;
@@ -219,6 +228,14 @@ async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emi
             cmd = cmds.recv() => match cmd {
                 Some(Cmd::Data(d)) => ch.data_bytes(d).await?,
                 Some(Cmd::Resize { cols, rows }) => ch.window_change(cols.into(), rows.into(), 0, 0).await?,
+                Some(Cmd::Files(req)) => {
+                    let tx = files_tx.get_or_insert_with(|| {
+                        let (t, r) = mpsc::unbounded_channel();
+                        tokio::spawn(files::actor(handle.clone(), r, ev.clone()));
+                        t
+                    });
+                    let _ = tx.send(req);
+                }
                 Some(Cmd::Close) | None => {
                     let _ = ch.eof().await;
                     break;

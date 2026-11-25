@@ -1,10 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod files;
 mod profiles;
 mod term;
 
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
-use profiles::{Kind, Profile};
+use profiles::{Kind, Profile, Settings};
 use session::{Cmd, Event};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ fn main() {
     if args.first().map(String::as_str) == Some("iap") {
         std::process::exit(run_iap_cli(args[1..].to_vec()));
     }
-    if let Err(e) = run_gui() {
+    if let Err(e) = run_gui(args) {
         eprintln!("myssh: {e}");
         std::process::exit(1);
     }
@@ -44,7 +45,8 @@ fn run_iap_cli(args: Vec<String>) -> i32 {
     }
 }
 
-fn run_gui() -> anyhow::Result<()> {
+/// `myssh [profile name…]` opens those sessions at startup.
+fn run_gui(args: Vec<String>) -> anyhow::Result<()> {
     let dir = profiles::data_dir();
     std::fs::create_dir_all(&dir)?;
     let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("myssh.log"))?;
@@ -62,7 +64,7 @@ fn run_gui() -> anyhow::Result<()> {
             .with_min_inner_size([480.0, 320.0]),
         ..Default::default()
     };
-    eframe::run_native("myssh", options, Box::new(|_cc| Ok(Box::new(App::new(rt)))))
+    eframe::run_native("myssh", options, Box::new(|_cc| Ok(Box::new(App::new(rt, args)))))
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
@@ -100,6 +102,7 @@ struct Tab {
     prompt: Option<PromptUi>,
     hostkey: Option<HostKeyUi>,
     want_focus: bool,
+    files: files::FilePane,
 }
 
 impl Tab {
@@ -113,6 +116,7 @@ impl Tab {
         loop {
             match self.rx.try_recv() {
                 Ok(Event::Data(d)) => self.term.feed(&d),
+                Ok(Event::Files(e)) => self.files.on_event(e),
                 Ok(Event::Status(s)) => {
                     self.write_note("90", &format!("• {s}"));
                     self.status = s;
@@ -132,6 +136,7 @@ impl Tab {
                 }
                 Ok(Event::Closed { error }) => {
                     self.state = TabState::Closed;
+                    self.files.on_disconnect();
                     match error {
                         Some(e) => {
                             self.write_note("31", &format!("\r\n✖ {e}"));
@@ -175,10 +180,13 @@ struct App {
     active: usize,
     next_id: u64,
     accounts: Vec<String>,
+    settings: Settings,
+    /// Profiles named on the command line, opened on the first frame.
+    startup: Vec<String>,
 }
 
 impl App {
-    fn new(rt: tokio::runtime::Runtime) -> Self {
+    fn new(rt: tokio::runtime::Runtime, startup: Vec<String>) -> Self {
         let profiles = profiles::load();
         Self {
             rt,
@@ -190,6 +198,8 @@ impl App {
             active: 0,
             next_id: 1,
             accounts: iap::list_accounts(),
+            settings: Settings::load(),
+            startup,
         }
     }
 
@@ -225,6 +235,7 @@ impl App {
             prompt: None,
             hostkey: None,
             want_focus: true,
+            files: files::FilePane::new(self.settings.show_hidden),
         });
         self.next_id += 1;
         self.active = self.tabs.len() - 1;
@@ -259,12 +270,19 @@ impl App {
         let prev = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
         let close = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::W);
         let dup = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::T);
-        let (n, p, c, d) = ctx.input_mut(|i| {
+        let files = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::F);
+        let (n, p, c, d, f) = ctx.input_mut(|i| {
             // Order matters: Ctrl+Shift+Tab must be consumed before Ctrl+Tab.
             let p = i.consume_shortcut(&prev);
             let n = i.consume_shortcut(&next);
-            (n, p, i.consume_shortcut(&close), i.consume_shortcut(&dup))
+            (n, p, i.consume_shortcut(&close), i.consume_shortcut(&dup), i.consume_shortcut(&files))
         });
+        if f {
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                t.files.open = !t.files.open;
+                t.want_focus = !t.files.open;
+            }
+        }
         let mut digit = None;
         for (k, idx) in [(Key::Num1, 0), (Key::Num2, 1), (Key::Num3, 2), (Key::Num4, 3), (Key::Num5, 4), (Key::Num6, 5), (Key::Num7, 6), (Key::Num8, 7), (Key::Num9, 8)] {
             if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, k)) {
@@ -500,11 +518,19 @@ impl App {
     fn tab_bar(&mut self, ui: &mut egui::Ui) -> Option<usize> {
         let mut close = None;
         ui.horizontal_wrapped(|ui| {
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                let n = t.files.active_transfers();
+                let label = if n > 0 { format!("🗀 Files ({n} ⬍)") } else { "🗀 Files".to_string() };
+                if ui.selectable_label(t.files.open, label).on_hover_text("Remote file browser (Ctrl+Shift+F)").clicked() {
+                    t.files.open = !t.files.open;
+                }
+                ui.separator();
+            }
             for (i, t) in self.tabs.iter_mut().enumerate() {
                 let dot = match t.state {
-                    TabState::Connecting => RichText::new("●").color(Color32::YELLOW),
-                    TabState::Connected => RichText::new("●").color(Color32::GREEN),
-                    TabState::Closed => RichText::new("●").color(Color32::GRAY),
+                    TabState::Connecting => RichText::new("⏺").color(Color32::YELLOW),
+                    TabState::Connected => RichText::new("⏺").color(Color32::GREEN),
+                    TabState::Closed => RichText::new("⏺").color(Color32::GRAY),
                 };
                 ui.label(dot.small());
                 let title: String = t.title.chars().take(30).collect();
@@ -512,13 +538,39 @@ impl App {
                     self.active = i;
                     t.want_focus = true;
                 }
-                if ui.small_button("✕").on_hover_text("Close (Ctrl+Shift+W)").clicked() {
+                if ui.small_button("✖").on_hover_text("Close (Ctrl+Shift+W)").clicked() {
                     close = Some(i);
                 }
                 ui.separator();
             }
         });
         close
+    }
+
+    /// Files dragged from Explorer onto the window upload to the active tab's remote directory.
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let (hovering, dropped) = ctx.input(|i| {
+            (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>())
+        });
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let connected = matches!(tab.state, TabState::Connected);
+        if hovering {
+            let text = if !connected {
+                "Not connected".to_string()
+            } else if tab.files.path().is_empty() {
+                "Drop to upload to the home directory".to_string()
+            } else {
+                format!("Drop to upload to {}", tab.files.path())
+            };
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop-overlay")));
+            let rect = ctx.screen_rect();
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(170));
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(22.0), Color32::WHITE);
+        }
+        if !dropped.is_empty() && connected {
+            tab.files.open = true;
+            tab.files.upload(dropped);
+        }
     }
 
     fn modals(&mut self, ctx: &egui::Context) {
@@ -595,13 +647,26 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        for name in std::mem::take(&mut self.startup) {
+            match self.profiles.iter().find(|p| p.name == name).cloned() {
+                Some(p) => {
+                    self.open(ctx, p);
+                    if std::env::var_os("MYSSH_FILES").is_some() {
+                        self.tabs.last_mut().unwrap().files.open = true;
+                    }
+                }
+                None => tracing::warn!("no profile named {name:?}"),
+            }
+        }
         for t in &mut self.tabs {
             t.pump();
+            t.files.tick(matches!(t.state, TabState::Connected));
         }
         self.shortcuts(ctx);
         self.sidebar(ctx);
         self.editor_window(ctx);
         self.modals(ctx);
+        self.handle_drops(ctx);
 
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| match self.tabs.get(self.active) {
@@ -612,16 +677,20 @@ impl eframe::App for App {
                     ui.label(&t.status);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.weak(format!("{c}×{r}"));
+                        if let Some(b) = t.files.backend() {
+                            ui.separator();
+                            ui.weak(b);
+                        }
                     });
                 }
                 None => {
-                    ui.weak("Double-click a session to connect. Ctrl+Tab switch · Ctrl+Shift+T duplicate · Ctrl+Shift+W close");
+                    ui.weak("Double-click a session to connect. Ctrl+Tab switch · Ctrl+Shift+T duplicate · Ctrl+Shift+W close · Ctrl+Shift+F files");
                 }
             });
         });
 
         let modal_open = self.editor.is_some()
-            || self.tabs.get(self.active).is_some_and(|t| t.prompt.is_some() || t.hostkey.is_some());
+            || self.tabs.get(self.active).is_some_and(|t| t.prompt.is_some() || t.hostkey.is_some() || t.files.has_dialog());
 
         egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
             if self.tabs.is_empty() {
@@ -654,6 +723,33 @@ impl eframe::App for App {
             }
 
             let tab = &mut self.tabs[active];
+            let connected = matches!(tab.state, TabState::Connected);
+            if tab.files.open {
+                let settings = &mut self.settings;
+                let changed = egui::SidePanel::right("files-panel")
+                    .resizable(true)
+                    .default_width(480.0)
+                    .min_width(260.0)
+                    .show_inside(ui, |ui| ui.push_id(("files", tab.id), |ui| tab.files.ui(ui, settings, connected)).inner)
+                    .inner;
+                if changed {
+                    settings.save();
+                }
+            }
+            for o in tab.files.take_out() {
+                match o {
+                    files::Out::Req(r) => {
+                        let _ = tab.tx.send(Cmd::Files(r));
+                    }
+                    files::Out::Shell(s) => {
+                        if connected {
+                            let _ = tab.tx.send(Cmd::Data(s.into_bytes()));
+                            tab.want_focus = true;
+                        }
+                    }
+                }
+            }
+
             let focus = std::mem::take(&mut tab.want_focus) && !modal_open;
             let out = egui::Frame::none()
                 .inner_margin(egui::Margin::same(4.0))
@@ -663,10 +759,19 @@ impl eframe::App for App {
             if let Some((cols, rows)) = out.resized {
                 let _ = tab.tx.send(Cmd::Resize { cols, rows });
             }
-            if !out.input.is_empty() && !modal_open && matches!(tab.state, TabState::Connected) {
+            if !out.input.is_empty() && !modal_open && connected {
                 let _ = tab.tx.send(Cmd::Data(out.input));
             }
         });
+
+        // Flush requests made by background tabs' panes (e.g. reconnect listings).
+        for t in &mut self.tabs {
+            for o in t.files.take_out() {
+                if let files::Out::Req(r) = o {
+                    let _ = t.tx.send(Cmd::Files(r));
+                }
+            }
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

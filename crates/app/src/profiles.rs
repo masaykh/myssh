@@ -124,3 +124,39 @@ pub fn save(profiles: &[Profile]) -> std::io::Result<()> {
     std::fs::write(&tmp, text)?;
     std::fs::rename(tmp, dir.join("profiles.toml"))
 }
+
+/// App-wide preferences: `%APPDATA%\myssh\settings.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Where downloads go.
+    pub download_dir: PathBuf,
+    pub show_hidden: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
+        Self { download_dir: home.join("Downloads"), show_hidden: false }
+    }
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        std::fs::read_to_string(data_dir().join("settings.toml"))
+            .ok()
+            .and_then(|t| toml::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let dir = data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = toml::to_string_pretty(self) {
+            let tmp = dir.join("settings.toml.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(tmp, dir.join("settings.toml"));
+            }
+        }
+    }
+}
