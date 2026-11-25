@@ -1,0 +1,8 @@
+# C compiler for crates with C parts (ring). MSYS2 UCRT64 gcc; ring's C code has no CRT-specific deps.
+[env]
+CC_x86_64_pc_windows_gnu = { value = "tools/gcc.cmd", relative = true }
+AR_x86_64_pc_windows_gnu = "C:/tools/msys64/ucrt64/bin/ar.exe"
+
+# raw-dylib (windows-* crates) needs dlltool (+ as next to it): MSYS2 UCRT64 binutils.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-Cdlltool=C:/tools/msys64/ucrt64/bin/dlltool.exe"]

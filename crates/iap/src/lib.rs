@@ -1,6 +1,7 @@
 //! Native Google Cloud IAP TCP-forwarding tunnels (no gcloud / Python at runtime).
 
 pub mod auth;
+pub mod cli;
 pub mod frame;
 pub mod gce;
 mod sqlite;
