@@ -6,6 +6,8 @@
 //!          Local forward, like `gcloud compute start-iap-tunnel`.
 //!   iapcat --print-token [--account A]
 //!   iapcat --accounts
+//!   iapcat --register-key --instance VM [--project P] [--zone Z] [--key PATH] [--user NAME] [--dry-run]
+//!          Authorize a key for the VM like `gcloud compute ssh` (OS Login or ssh-keys metadata).
 
 use anyhow::{anyhow, Result};
 use iap::{TokenProvider, Target};
@@ -21,6 +23,10 @@ struct Args {
     listen: Option<String>,
     print_token: bool,
     accounts: bool,
+    register_key: bool,
+    dry_run: bool,
+    key: Option<String>,
+    user: Option<String>,
 }
 
 fn parse() -> Result<Args> {
@@ -37,8 +43,12 @@ fn parse() -> Result<Args> {
             "--listen" => a.listen = Some(val()?),
             "--print-token" => a.print_token = true,
             "--accounts" => a.accounts = true,
+            "--register-key" => a.register_key = true,
+            "--dry-run" => a.dry_run = true,
+            "--key" => a.key = Some(val()?),
+            "--user" => a.user = Some(val()?),
             "-h" | "--help" => {
-                eprintln!("usage: iapcat --instance VM [--project P] [--zone Z] [--port 22] [--account A] [--listen ADDR]\n       iapcat --print-token [--account A]\n       iapcat --accounts");
+                eprintln!("usage: iapcat --instance VM [--project P] [--zone Z] [--port 22] [--account A] [--listen ADDR]\n       iapcat --print-token [--account A]\n       iapcat --accounts\n       iapcat --register-key --instance VM [--project P] [--zone Z] [--key PATH] [--user NAME] [--dry-run]");
                 std::process::exit(0);
             }
             other => return Err(anyhow!("unknown argument {other}")),
@@ -76,6 +86,31 @@ async fn main() -> Result<()> {
     let project = args.project.or(cfg.project).ok_or_else(|| anyhow!("--project required (no gcloud default)"))?;
     let zone = args.zone.or(cfg.zone).ok_or_else(|| anyhow!("--zone required (no gcloud default)"))?;
     let instance = args.instance.ok_or_else(|| anyhow!("--instance required"))?;
+    if args.register_key {
+        let key = args
+            .key
+            .map(std::path::PathBuf::from)
+            .or_else(iap::gce::default_key_path)
+            .ok_or_else(|| anyhow!("--key required"))?;
+        let pubkey = iap::gce::read_public_key(&key)?;
+        let gce = iap::gce::Gce::new(&tokens);
+        let (method, _, _) = gce.detect(&project, &zone, &instance).await?;
+        eprintln!("key:    {} ({})", key.display(), pubkey.split_whitespace().next().unwrap_or("?"));
+        eprintln!("method: {method:?}");
+        if args.dry_run {
+            if method != iap::gce::Method::OsLogin {
+                let acc = tokens.account().unwrap_or_default();
+                eprintln!("user:   {}", args.user.unwrap_or_else(|| iap::gce::default_metadata_username(acc)));
+            }
+            eprintln!("dry run: nothing written");
+            return Ok(());
+        }
+        let r = gce.register_key(&project, &zone, &instance, &pubkey, args.user.as_deref()).await?;
+        let state = if r.changed { "registered" } else { "already present" };
+        println!("{state} via {:?}; log in as: {}", r.method, r.username);
+        return Ok(());
+    }
+
     let target = Target::instance(&project, &zone, &instance, args.port);
 
     if let Some(l) = args.listen {

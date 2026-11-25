@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod frame;
+pub mod gce;
 mod sqlite;
 pub mod tunnel;
 
