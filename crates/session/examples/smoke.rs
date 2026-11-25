@@ -54,6 +54,7 @@ fn main() {
             Forward { kind: ForwardKind::Remote, bind_port: 18024, host: "127.0.0.1".into(), port: 18025, ..Default::default() },
         ],
         secrets: Arc::new(session::NoSecrets),
+        command: None,
         known_hosts: kh,
         cols: 100,
         rows: 30,
@@ -75,6 +76,7 @@ fn main() {
     let mut out = Vec::new();
     let mut ok = true;
     let mut changes = 0;
+    let mut joins: Vec<std::thread::JoinHandle<()>> = Vec::new();
     for ev in erx {
         match ev {
             Event::Status(s) => eprintln!("[status] {s}"),
@@ -97,8 +99,20 @@ fn main() {
                     // Second shell on the same connection.
                     let (t2, r2) = tokio::sync::mpsc::unbounded_channel();
                     let (e2, er2) = std::sync::mpsc::channel();
-                    tx.send(Cmd::NewShell { cmds: r2, events: e2, wake: Arc::new(|| {}), cols: 80, rows: 24 }).unwrap();
-                    std::thread::spawn(move || {
+                    tx.send(Cmd::NewShell { cmds: r2, events: e2, wake: Arc::new(|| {}), cols: 80, rows: 24, command: session::Mux::Tmux.attach_command("myssh-smoke") }).unwrap();
+                    let (rt2, rr2) = std::sync::mpsc::channel();
+                    tx.send(Cmd::Run { command: "tmux -V; screen -v | head -1".into(), reply: rt2 }).unwrap();
+                    std::thread::spawn(move || eprintln!("[run] {:?}", rr2.recv()));
+                    let txl = tx.clone();
+                    joins.push(std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let (lt, lr) = std::sync::mpsc::channel();
+                        txl.send(Cmd::Run { command: session::Mux::Tmux.list_command().unwrap().into(), reply: lt }).unwrap();
+                        if let Ok(Ok(out)) = lr.recv() {
+                            eprintln!("[tmux ls] {:?}", session::Mux::Tmux.parse_list(&out));
+                        }
+                    }));
+                    joins.push(std::thread::spawn(move || {
                         let mut sent = false;
                         let mut buf = Vec::new();
                         for ev in er2 {
@@ -107,18 +121,18 @@ fn main() {
                                     buf.extend_from_slice(&d);
                                     if !sent {
                                         sent = true;
-                                        t2.send(Cmd::Data(b"echo SHELL2:$((6*7)); exit\r".to_vec())).unwrap();
+                                        t2.send(Cmd::Data(b"sleep 5; echo SHELL2:$((6*7)):${TMUX:+in-tmux}; tmux kill-session\r".to_vec())).unwrap();
                                     }
                                 }
                                 Event::Closed { error } => {
-                                    let ok = String::from_utf8_lossy(&buf).contains("SHELL2:42");
+                                    let ok = String::from_utf8_lossy(&buf).contains("SHELL2:42:in-tmux");
                                     eprintln!("[shell2] closed {error:?}, output ok: {ok}");
                                     break;
                                 }
                                 _ => {}
                             }
                         }
-                    });
+                    }));
                     tx.send(Cmd::Resize { cols: 120, rows: 40 }).unwrap();
                     tx.send(Cmd::Files(FileReq::List { path: String::new() })).unwrap();
                 }
@@ -200,6 +214,9 @@ fn main() {
                 break;
             }
         }
+    }
+    for j in joins {
+        let _ = j.join();
     }
     let text = String::from_utf8_lossy(&out);
     if std::env::var_os("SMOKE_RAW").is_some() {

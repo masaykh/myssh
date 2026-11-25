@@ -1,7 +1,7 @@
 //! Saved connection profiles: `%APPDATA%\myssh\profiles.toml`; app settings: `settings.toml`.
 
 use serde::{Deserialize, Serialize};
-use session::Forward;
+use session::{Forward, Mux};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -42,6 +42,10 @@ pub struct Profile {
     pub key_path: String,
     /// Try keys from Pageant / the Windows OpenSSH agent.
     pub use_agent: bool,
+    /// Run tmux / screen instead of a plain shell: each tab is one multiplexer session.
+    pub mux: Mux,
+    /// Session name for the first tab (more tabs get name-2, name-3, …). Empty = "main".
+    pub mux_session: String,
     #[serde(rename = "forward")]
     pub forwards: Vec<Forward>,
 }
@@ -63,6 +67,8 @@ impl Default for Profile {
             user: String::new(),
             key_path: String::new(),
             use_agent: true,
+            mux: Mux::None,
+            mux_session: String::new(),
             forwards: Vec::new(),
         }
     }
@@ -76,6 +82,12 @@ pub fn new_id() -> String {
 }
 
 impl Profile {
+    /// Multiplexer session the first tab attaches to.
+    pub fn mux_name(&self) -> String {
+        let n = self.mux_session.trim();
+        if n.is_empty() { "main".into() } else { n.into() }
+    }
+
     fn account(&self) -> Option<String> {
         Some(self.account.trim().to_string()).filter(|a| !a.is_empty())
     }

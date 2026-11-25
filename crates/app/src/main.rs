@@ -8,7 +8,7 @@ mod vault;
 
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
 use profiles::{Kind, Profile, Settings};
-use session::{Cmd, Event, Forward, ForwardKind, PromptReply};
+use session::{Cmd, Event, Forward, ForwardKind, Mux, MuxSession, PromptReply};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
@@ -112,6 +112,9 @@ struct Tab {
     forwards: Vec<String>,
     /// Second shell on another tab's connection.
     shared: bool,
+    /// tmux / screen session shown in this tab.
+    mux: Mux,
+    mux_name: String,
     find: Option<FindUi>,
     /// Auto-reconnect bookkeeping.
     ever_connected: bool,
@@ -220,7 +223,10 @@ impl Tab {
             let _ = self.tx.send(Cmd::Data(replies));
         }
         if let Some(t) = self.term.take_title() {
-            self.title = if t.is_empty() { self.profile.name.clone() } else { t };
+            // Multiplexer tabs keep "profile · session" so they stay identifiable.
+            if self.mux == Mux::None {
+                self.title = if t.is_empty() { self.profile.name.clone() } else { t };
+            }
         }
     }
 }
@@ -246,6 +252,26 @@ enum TabAction {
     Duplicate(usize),
     NewConnection(usize),
     Reconnect(usize),
+    Sessions(usize, Mux),
+}
+
+/// "tmux sessions" / "screen sessions" window for one tab's host.
+struct MuxBrowser {
+    tab_id: u64,
+    mux: Mux,
+    host: String,
+    pending: Option<Receiver<Result<String, String>>>,
+    /// A kill is running; refresh when it finishes.
+    killing: Option<Receiver<Result<String, String>>>,
+    result: Option<Result<Vec<MuxSession>, String>>,
+    new_name: String,
+}
+
+enum MuxAction {
+    Open(String),
+    Kill(String),
+    Refresh,
+    Close,
 }
 
 struct App {
@@ -266,6 +292,35 @@ struct App {
     picker: Option<picker::Picker>,
     zoom_pending: bool,
     applied_theme: String,
+    mux_browser: Option<MuxBrowser>,
+}
+
+/// Icon parts for a tab or profile: transport (colored by state), multiplexer, shared-connection mark.
+fn kind_badges(kind: Kind, mux: Mux, shared: bool, state_color: Color32) -> (Vec<RichText>, String) {
+    let (glyph, transport) = match kind {
+        Kind::Direct => ("🖧", "SSH"),
+        Kind::Iap => ("☁", "Cloud IAP"),
+        Kind::Tunnel => ("⬌", "IAP tunnel"),
+    };
+    let mut parts = vec![RichText::new(glyph).color(state_color)];
+    let mut what = String::new();
+    match mux {
+        Mux::Tmux => {
+            parts.push(RichText::new("⊞").color(Color32::from_rgb(0x5f, 0xc8, 0x7a)));
+            what.push_str("tmux over ");
+        }
+        Mux::Screen => {
+            parts.push(RichText::new("🗐").color(Color32::from_rgb(0xe8, 0xa0, 0x40)));
+            what.push_str("screen over ");
+        }
+        Mux::None => {}
+    }
+    what.push_str(transport);
+    if shared {
+        parts.push(RichText::new("🔗").color(Color32::from_rgb(0x4a, 0x90, 0xe2)));
+        what.push_str(" · shares the connection of another tab");
+    }
+    (parts, what)
 }
 
 impl App {
@@ -288,6 +343,7 @@ impl App {
             picker: None,
             zoom_pending: false,
             applied_theme: String::new(),
+            mux_browser: None,
         }
     }
 
@@ -296,7 +352,7 @@ impl App {
         Arc::new(move || ctx.request_repaint())
     }
 
-    fn spawn_session(&self, ctx: &egui::Context, profile: &Profile, size: (u16, u16)) -> (UnboundedSender<Cmd>, Receiver<Event>) {
+    fn spawn_session(&self, ctx: &egui::Context, profile: &Profile, size: (u16, u16), mux: Mux, mux_name: &str) -> (UnboundedSender<Cmd>, Receiver<Event>) {
         let (etx, erx) = std::sync::mpsc::channel();
         let wake = Self::wake(ctx);
         if profile.kind == Kind::Tunnel {
@@ -308,6 +364,7 @@ impl App {
             key_path: Some(profile.key_path.trim()).filter(|k| !k.is_empty()).map(Into::into),
             use_agent: profile.use_agent,
             forwards: profile.forwards.clone(),
+            command: mux.attach_command(mux_name),
             secrets: self.vault.for_profile(&profile.id),
             known_hosts: profiles::data_dir().join("known_hosts"),
             cols: size.0,
@@ -316,10 +373,12 @@ impl App {
         (session::spawn(self.rt.handle(), spec, etx, wake), erx)
     }
 
-    fn push_tab(&mut self, profile: Profile, term: term::Terminal, tx: UnboundedSender<Cmd>, rx: Receiver<Event>, shared: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn push_tab(&mut self, profile: Profile, term: term::Terminal, tx: UnboundedSender<Cmd>, rx: Receiver<Event>, shared: bool, mux: Mux, mux_name: String) {
+        let title = if mux == Mux::None { profile.name.clone() } else { format!("{} · {mux_name}", profile.name) };
         self.tabs.push(Tab {
             id: self.next_id,
-            title: profile.name.clone(),
+            title,
             profile,
             term,
             tx,
@@ -332,6 +391,8 @@ impl App {
             files: files::FilePane::new(self.settings.show_hidden),
             forwards: Vec::new(),
             shared,
+            mux,
+            mux_name,
             find: None,
             ever_connected: false,
             attempts: 0,
@@ -339,6 +400,21 @@ impl App {
         });
         self.next_id += 1;
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Index of an open (not closed) tab showing this multiplexer session.
+    fn mux_tab(&self, profile_id: &str, mux: Mux, name: &str) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.profile.id == profile_id && t.mux == mux && t.mux_name == name && !matches!(t.state, TabState::Closed))
+    }
+
+    /// `base`, else `base-2`, `base-3`, … — the first name no open tab of this profile uses.
+    fn free_mux_name(&self, profile_id: &str, mux: Mux, base: &str) -> String {
+        (1..)
+            .map(|n| if n == 1 { base.to_string() } else { format!("{base}-{n}") })
+            .find(|name| self.mux_tab(profile_id, mux, name).is_none())
+            .unwrap()
     }
 
     fn open(&mut self, ctx: &egui::Context, profile: Profile) {
@@ -349,37 +425,59 @@ impl App {
                 return;
             }
         }
+        let mux = if profile.kind == Kind::Tunnel { Mux::None } else { profile.mux };
+        let name = if mux == Mux::None { String::new() } else { self.free_mux_name(&profile.id, mux, &profile.mux_name()) };
         let term = term::Terminal::new();
-        let (tx, rx) = self.spawn_session(ctx, &profile, term.size());
-        self.push_tab(profile, term, tx, rx, false);
+        let (tx, rx) = self.spawn_session(ctx, &profile, term.size(), mux, &name);
+        self.push_tab(profile, term, tx, rx, false, mux, name);
     }
 
-    /// New tab with another shell on tab `i`'s connection (no new login / IAP handshake).
-    fn duplicate(&mut self, ctx: &egui::Context, i: usize) {
+    /// New tab on tab `i`'s connection (no new login / IAP handshake) running `mux` session `name`.
+    fn open_on_connection(&mut self, ctx: &egui::Context, i: usize, mux: Mux, name: String) {
         let src = &self.tabs[i];
-        if src.is_tunnel() || !matches!(src.state, TabState::Connected) {
-            let p = src.profile.clone();
-            self.open(ctx, p);
-            return;
+        let profile = src.profile.clone();
+        if mux != Mux::None {
+            if let Some(j) = self.mux_tab(&profile.id, mux, &name) {
+                self.active = j;
+                self.tabs[j].want_focus = true;
+                return;
+            }
         }
         let term = term::Terminal::new();
-        let (cols, rows) = term.size();
-        let (ctx_tx, crx) = tokio::sync::mpsc::unbounded_channel();
-        let (etx, erx) = std::sync::mpsc::channel();
-        if src.tx.send(Cmd::NewShell { cmds: crx, events: etx, wake: Self::wake(ctx), cols, rows }).is_err() {
-            let p = src.profile.clone();
-            self.open(ctx, p);
+        let size = term.size();
+        if src.is_tunnel() || !matches!(src.state, TabState::Connected) {
+            let (tx, rx) = self.spawn_session(ctx, &profile, size, mux, &name);
+            self.push_tab(profile, term, tx, rx, false, mux, name);
             return;
         }
-        let profile = src.profile.clone();
-        self.push_tab(profile, term, ctx_tx, erx, true);
+        let (ctx_tx, crx) = tokio::sync::mpsc::unbounded_channel();
+        let (etx, erx) = std::sync::mpsc::channel();
+        let cmd = Cmd::NewShell { cmds: crx, events: etx, wake: Self::wake(ctx), cols: size.0, rows: size.1, command: mux.attach_command(&name) };
+        if src.tx.send(cmd).is_err() {
+            let (tx, rx) = self.spawn_session(ctx, &profile, size, mux, &name);
+            self.push_tab(profile, term, tx, rx, false, mux, name);
+            return;
+        }
+        self.push_tab(profile, term, ctx_tx, erx, true, mux, name);
+    }
+
+    /// Ctrl+Shift+T: another shell (or a new multiplexer session) on the same connection.
+    fn duplicate(&mut self, ctx: &egui::Context, i: usize) {
+        let (mux, base, pid) = {
+            let t = &self.tabs[i];
+            let base = if t.mux == Mux::None { String::new() } else { t.profile.mux_name() };
+            (t.mux, base, t.profile.id.clone())
+        };
+        let name = if mux == Mux::None { String::new() } else { self.free_mux_name(&pid, mux, &base) };
+        self.open_on_connection(ctx, i, mux, name);
     }
 
     fn reconnect(&mut self, ctx: &egui::Context, i: usize) {
         let size = self.tabs[i].term.size();
         let profile = self.tabs[i].profile.clone();
+        let (mux, name) = (self.tabs[i].mux, self.tabs[i].mux_name.clone());
         let _ = self.tabs[i].tx.send(Cmd::Close);
-        let (tx, rx) = self.spawn_session(ctx, &profile, size);
+        let (tx, rx) = self.spawn_session(ctx, &profile, size, mux, &name);
         let t = &mut self.tabs[i];
         t.term.feed(b"\r\n");
         t.tx = tx;
@@ -408,11 +506,141 @@ impl App {
             TabAction::Duplicate(i) => self.duplicate(ctx, i),
             TabAction::NewConnection(i) => {
                 let p = self.tabs[i].profile.clone();
+                let mux = self.tabs[i].mux;
+                let name = if mux == Mux::None { String::new() } else { self.free_mux_name(&p.id, mux, &p.mux_name()) };
                 let term = term::Terminal::new();
-                let (tx, rx) = self.spawn_session(ctx, &p, term.size());
-                self.push_tab(p, term, tx, rx, false);
+                let (tx, rx) = self.spawn_session(ctx, &p, term.size(), mux, &name);
+                self.push_tab(p, term, tx, rx, false, mux, name);
             }
             TabAction::Reconnect(i) => self.reconnect(ctx, i),
+            TabAction::Sessions(i, mux) => {
+                let t = &self.tabs[i];
+                let mut b = MuxBrowser { tab_id: t.id, mux, host: t.profile.name.clone(), pending: None, killing: None, result: None, new_name: String::new() };
+                b.pending = Self::mux_run(t, mux.list_command().unwrap_or("true"));
+                self.mux_browser = Some(b);
+            }
+        }
+    }
+
+    fn mux_run(t: &Tab, command: &str) -> Option<Receiver<Result<String, String>>> {
+        let (reply, rx) = std::sync::mpsc::channel();
+        t.tx.send(Cmd::Run { command: command.into(), reply }).ok().map(|_| rx)
+    }
+
+    fn mux_browser_window(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.mux_browser else { return };
+        let Some(ti) = self.tabs.iter().position(|t| t.id == b.tab_id) else {
+            self.mux_browser = None;
+            return;
+        };
+        if let Some(rx) = &b.pending {
+            match rx.try_recv() {
+                Ok(r) => {
+                    b.result = Some(r.map(|out| b.mux.parse_list(&out)));
+                    b.pending = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    b.result = Some(Err("connection closed".into()));
+                    b.pending = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut refresh = false;
+        if let Some(rx) = &b.killing {
+            match rx.try_recv() {
+                Ok(Err(e)) => {
+                    b.result = Some(Err(e));
+                    b.killing = None;
+                }
+                Ok(Ok(_)) | Err(TryRecvError::Disconnected) => {
+                    b.killing = None;
+                    refresh = true;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let mut action = if refresh { Some(MuxAction::Refresh) } else { None };
+        let mut open = true;
+        let pid = self.tabs[ti].profile.id.clone();
+        let tabs = &self.tabs;
+        let open_in_tab = |name: &str| tabs.iter().any(|t| t.profile.id == pid && t.mux == b.mux && t.mux_name == name && !matches!(t.state, TabState::Closed));
+        egui::Window::new(format!("{} sessions on {}", b.mux.label(), b.host))
+            .id(egui::Id::new("mux-browser"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                if b.pending.is_some() || b.killing.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("asking the server…");
+                    });
+                }
+                match &b.result {
+                    Some(Err(e)) => {
+                        ui.colored_label(Color32::LIGHT_RED, e);
+                    }
+                    Some(Ok(list)) if list.is_empty() => {
+                        ui.weak(format!("No {} sessions are running.", b.mux.label()));
+                    }
+                    Some(Ok(list)) => {
+                        egui::Grid::new("mux-list").num_columns(4).spacing([12.0, 6.0]).striped(true).show(ui, |ui| {
+                            for s in list {
+                                ui.label(RichText::new(&s.name).strong());
+                                let mut info = Vec::new();
+                                if let Some(w) = s.windows {
+                                    info.push(format!("{w} window{}", if w == 1 { "" } else { "s" }));
+                                }
+                                info.push(if open_in_tab(&s.name) { "open in a tab".into() } else if s.attached { "attached elsewhere".into() } else { "detached".into() });
+                                ui.weak(info.join(" · "));
+                                if ui.button(if open_in_tab(&s.name) { "Show" } else { "Open" }).clicked() {
+                                    action = Some(MuxAction::Open(s.name.clone()));
+                                }
+                                if ui.button(RichText::new("Kill").color(Color32::LIGHT_RED)).on_hover_text("End this session and everything running in it").clicked() {
+                                    action = Some(MuxAction::Kill(s.name.clone()));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    }
+                    None => {}
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut b.new_name).hint_text("new session name").desired_width(180.0));
+                    let name = b.new_name.trim().to_string();
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (ui.add_enabled(!name.is_empty(), egui::Button::new("Create & open")).clicked() || enter) && !name.is_empty() {
+                        action = Some(MuxAction::Open(name));
+                    }
+                    if ui.button("⟳").on_hover_text("Refresh").clicked() {
+                        action = Some(MuxAction::Refresh);
+                    }
+                });
+                ui.weak("Each session opens in its own tab on this connection.");
+            });
+        if !open {
+            action = Some(MuxAction::Close);
+        }
+        match action {
+            Some(MuxAction::Open(name)) => {
+                let mux = b.mux;
+                self.mux_browser = None;
+                self.open_on_connection(ctx, ti, mux, name);
+            }
+            Some(MuxAction::Kill(name)) => {
+                if let Some(cmd) = b.mux.kill_command(&name) {
+                    b.killing = Self::mux_run(&self.tabs[ti], &cmd);
+                }
+            }
+            Some(MuxAction::Refresh) => {
+                b.pending = Self::mux_run(&self.tabs[ti], b.mux.list_command().unwrap_or("true"));
+            }
+            Some(MuxAction::Close) => self.mux_browser = None,
+            None => {}
         }
     }
 
@@ -578,12 +806,16 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let mut row = |ui: &mut egui::Ui, i: usize, act: &mut Option<Act>| {
                     let p = &self.profiles[i];
-                    let icon = match p.kind {
-                        Kind::Direct => "🖧",
-                        Kind::Iap => "☁",
-                        Kind::Tunnel => "⬌",
-                    };
-                    let r = ui.selectable_label(self.selected == Some(i), format!("{icon} {}", p.name)).on_hover_text(p.summary());
+                    // Same icon parts as the tabs (multicolored), then the name.
+                    let mux = if p.kind == Kind::Tunnel { Mux::None } else { p.mux };
+                    let (badges, what) = kind_badges(p.kind, mux, false, ui.visuals().text_color());
+                    let mut job = egui::text::LayoutJob::default();
+                    for b in badges {
+                        b.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+                    }
+                    RichText::new(format!(" {}", p.name)).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+                    let hover = if mux == Mux::None { format!("{}\n{what}", p.summary()) } else { format!("{}\n{what}, session \"{}\"", p.summary(), p.mux_name()) };
+                    let r = ui.selectable_label(self.selected == Some(i), job).on_hover_text(hover);
                     if r.clicked() {
                         self.selected = Some(i);
                     }
@@ -778,6 +1010,18 @@ impl App {
                             ui.checkbox(&mut p.use_agent, "Try keys from Pageant / OpenSSH agent");
                             ui.end_row();
 
+                            ui.label("Multiplexer");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut p.mux, Mux::None, "none");
+                                ui.radio_value(&mut p.mux, Mux::Tmux, "⊞ tmux");
+                                ui.radio_value(&mut p.mux, Mux::Screen, "🗐 screen");
+                                if p.mux != Mux::None {
+                                    ui.add(egui::TextEdit::singleline(&mut p.mux_session).hint_text("main").desired_width(90.0))
+                                        .on_hover_text("Session to attach to (created if missing). More tabs get name-2, name-3…");
+                                }
+                            });
+                            ui.end_row();
+
                             ui.label("Password");
                             ui.horizontal(|ui| {
                                 let has = saved.iter().any(|n| n.starts_with("password:"));
@@ -919,12 +1163,38 @@ impl App {
                 ui.separator();
             }
             for (i, t) in self.tabs.iter_mut().enumerate() {
+                // Keep icon, title and close button on one row: wrap before the tab if it will not fit.
+                {
+                    let title: String = t.title.chars().take(30).collect();
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let text_w = ui.fonts(|f| f.layout_no_wrap(title, font, Color32::WHITE).size().x);
+                    let badges = 1 + (t.mux != Mux::None) as usize + t.shared as usize + (t.prompt.is_some() || t.hostkey.is_some()) as usize;
+                    let est = text_w + badges as f32 * 18.0 + 60.0;
+                    if ui.available_width() < est {
+                        ui.end_row();
+                    }
+                }
                 let color = match t.state {
-                    TabState::Connecting => Color32::YELLOW,
-                    TabState::Connected => Color32::GREEN,
+                    TabState::Connecting => Color32::from_rgb(0xd9, 0x9a, 0x00),
+                    TabState::Connected => Color32::from_rgb(0x2e, 0xb8, 0x4b),
                     TabState::Closed => Color32::GRAY,
                 };
-                ui.label(RichText::new(if t.is_tunnel() { "⬌" } else { "⏺" }).color(color).small());
+                let state = match t.state {
+                    TabState::Connecting => "connecting",
+                    TabState::Connected => "connected",
+                    TabState::Closed => "closed",
+                };
+                let (badges, what) = kind_badges(t.profile.kind, t.mux, t.shared, color);
+                // One label (multicolored layout job) so the wrapping layout can measure it.
+                let mut job = egui::text::LayoutJob::default();
+                for b in badges {
+                    b.append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Center);
+                }
+                let icon = ui.label(job);
+                icon.on_hover_text(format!("{what} · {state}"));
+                if t.prompt.is_some() || t.hostkey.is_some() {
+                    ui.label(RichText::new("⚠").color(Color32::from_rgb(0xff, 0x8c, 0x00))).on_hover_text("waiting for your answer — open this tab");
+                }
                 let title: String = t.title.chars().take(30).collect();
                 let r = ui.selectable_label(i == self.active, title);
                 if r.clicked() {
@@ -933,11 +1203,28 @@ impl App {
                 }
                 let connected = matches!(t.state, TabState::Connected);
                 let tunnel = t.is_tunnel();
-                r.on_hover_text(if t.shared { "shares the SSH connection of another tab" } else { "" }).context_menu(|ui| {
+                let tab_mux = t.mux;
+                r.on_hover_text(format!("{what} · {state}")).context_menu(|ui| {
                     ui.set_min_width(250.0);
-                    if !tunnel && ui.add_enabled(connected, egui::Button::new("Duplicate (same connection)   Ctrl+Shift+T")).clicked() {
+                    let dup = if tab_mux == Mux::None { "Duplicate (same connection)   Ctrl+Shift+T".to_string() } else { format!("New {} session (same connection)   Ctrl+Shift+T", tab_mux.label()) };
+                    if !tunnel && ui.add_enabled(connected, egui::Button::new(dup)).clicked() {
                         action = Some(TabAction::Duplicate(i));
                         ui.close_menu();
+                    }
+                    if !tunnel {
+                        // The tab's own multiplexer first; both are offered for plain shells.
+                        let muxes: &[Mux] = match tab_mux {
+                            Mux::Tmux => &[Mux::Tmux, Mux::Screen],
+                            Mux::Screen => &[Mux::Screen, Mux::Tmux],
+                            Mux::None => &[Mux::Tmux, Mux::Screen],
+                        };
+                        for &m in muxes {
+                            if ui.add_enabled(connected, egui::Button::new(format!("{} sessions…", m.label()))).clicked() {
+                                action = Some(TabAction::Sessions(i, m));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
                     }
                     if !tunnel && ui.button("New connection to same host").clicked() {
                         action = Some(TabAction::NewConnection(i));
@@ -1079,6 +1366,8 @@ impl App {
     }
 
     fn modals(&mut self, ctx: &egui::Context) {
+        // Trusting a key also answers other tabs waiting on the same host and key.
+        let mut trusted: Option<(String, String)> = None;
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         if let Some(hk) = &mut tab.hostkey {
             let mut answer = None;
@@ -1097,6 +1386,9 @@ impl App {
                 });
             });
             if let Some(a) = answer {
+                if a {
+                    trusted = Some((hk.host.clone(), hk.fingerprint.clone()));
+                }
                 if let Some(r) = hk.reply.take() {
                     let _ = r.send(a);
                 }
@@ -1142,6 +1434,15 @@ impl App {
                 tab.want_focus = true;
             }
         }
+        if let Some((host, fp)) = trusted {
+            for t in &mut self.tabs {
+                if t.hostkey.as_ref().is_some_and(|k| k.host == host && k.fingerprint == fp) {
+                    if let Some(r) = t.hostkey.take().and_then(|mut k| k.reply.take()) {
+                        let _ = r.send(true);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1180,6 +1481,7 @@ impl eframe::App for App {
         self.sidebar(ctx);
         self.editor_window(ctx);
         self.picker_window(ctx);
+        self.mux_browser_window(ctx);
         self.settings_window(ctx);
         self.modals(ctx);
         self.handle_drops(ctx);
@@ -1212,7 +1514,7 @@ impl eframe::App for App {
             });
         });
 
-        let modal_open = self.editor.is_some() || self.picker.is_some() || self.tabs.get(self.active).is_some_and(|t| t.prompt.is_some() || t.hostkey.is_some() || t.files.has_dialog());
+        let modal_open = self.editor.is_some() || self.picker.is_some() || self.mux_browser.is_some() || self.tabs.get(self.active).is_some_and(|t| t.prompt.is_some() || t.hostkey.is_some() || t.files.has_dialog());
 
         egui::CentralPanel::default().frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill)).show(ctx, |ui| {
             if self.tabs.is_empty() {

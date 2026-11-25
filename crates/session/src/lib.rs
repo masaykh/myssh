@@ -10,9 +10,11 @@ pub use russh;
 
 mod files;
 mod forward;
+mod mux;
 mod scp;
 pub use files::{basename, join, parent, EntryKind, FileEvent, FileReq, Job, RemoteEntry};
 pub use forward::{Forward, ForwardKind};
+pub use mux::{Mux, MuxSession};
 
 use anyhow::{anyhow, bail, Context, Result};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -67,6 +69,8 @@ pub struct ConnectSpec {
     /// Try keys from Pageant / the OpenSSH agent.
     pub use_agent: bool,
     pub forwards: Vec<Forward>,
+    /// Run this instead of a login shell (e.g. a tmux attach command, see [`Mux::attach_command`]).
+    pub command: Option<String>,
     pub secrets: Arc<dyn Secrets>,
     pub known_hosts: PathBuf,
     pub cols: u16,
@@ -82,7 +86,9 @@ pub enum Cmd {
     /// File browser / transfer request (opens SFTP on first use).
     Files(FileReq),
     /// Open another shell on this connection (duplicate tab), talking over the given channels.
-    NewShell { cmds: mpsc::UnboundedReceiver<Cmd>, events: std::sync::mpsc::Sender<Event>, wake: Wake, cols: u16, rows: u16 },
+    NewShell { cmds: mpsc::UnboundedReceiver<Cmd>, events: std::sync::mpsc::Sender<Event>, wake: Wake, cols: u16, rows: u16, command: Option<String> },
+    /// Run a command on this connection (no pty) and reply with its stdout.
+    Run { command: String, reply: std::sync::mpsc::Sender<Result<String, String>> },
     Close,
 }
 
@@ -219,6 +225,7 @@ struct ShellReq {
     ev: Emitter,
     cols: u16,
     rows: u16,
+    command: Option<String>,
 }
 
 async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter) -> Result<()> {
@@ -297,7 +304,7 @@ async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter
             let _ = done.send(());
         });
     };
-    start_shell(ShellReq { cmds, ev: ev.clone(), cols: spec.cols, rows: spec.rows });
+    start_shell(ShellReq { cmds, ev: ev.clone(), cols: spec.cols, rows: spec.rows, command: spec.command.clone() });
     let mut live = 1usize;
     while live > 0 {
         tokio::select! {
@@ -316,10 +323,13 @@ async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter
 }
 
 async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq) -> Result<()> {
-    let ShellReq { mut cmds, ev, cols, rows } = req;
+    let ShellReq { mut cmds, ev, cols, rows, command } = req;
     let mut ch = handle.channel_open_session().await.context("opening shell channel")?;
     ch.request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
-    ch.request_shell(false).await?;
+    match &command {
+        Some(c) => ch.exec(false, c.as_str()).await?,
+        None => ch.request_shell(false).await?,
+    }
     let mut files_tx: Option<mpsc::UnboundedSender<FileReq>> = None;
 
     loop {
@@ -342,10 +352,18 @@ async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq
                     });
                     let _ = tx.send(req);
                 }
-                Some(Cmd::NewShell { cmds, events, wake, cols, rows }) => {
+                Some(Cmd::NewShell { cmds, events, wake, cols, rows, command }) => {
                     let new_ev = Emitter { tx: events, wake };
                     new_ev.send(Event::Connected { user: String::new() });
-                    let _ = ctl.send(ShellReq { cmds, ev: new_ev, cols, rows });
+                    let _ = ctl.send(ShellReq { cmds, ev: new_ev, cols, rows, command });
+                }
+                Some(Cmd::Run { command, reply }) => {
+                    let (h, wake) = (handle.clone(), ev.wake.clone());
+                    tokio::spawn(async move {
+                        let r = run_capture(&h, &command).await.map_err(|e| format!("{e:#}"));
+                        let _ = reply.send(r);
+                        wake();
+                    });
                 }
                 Some(Cmd::Close) | None => {
                     let _ = ch.eof().await;
@@ -646,4 +664,24 @@ pub fn spawn_tunnel(rt: &tokio::runtime::Handle, spec: TunnelSpec, events: std::
         ev.send(Event::Closed { error: res.err().map(|e| format!("{e:#}")) });
     });
     tx
+}
+
+/// Run `command` on its own channel (no pty) and return stdout (stderr appended on failure).
+async fn run_capture(handle: &Conn, command: &str) -> Result<String> {
+    let mut ch = handle.channel_open_session().await?;
+    ch.exec(true, command).await?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    while let Some(m) = ch.wait().await {
+        match m {
+            ChannelMsg::Data { data } => out.extend_from_slice(&data),
+            ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
+            ChannelMsg::Failure => bail!("server refused to run the command"),
+            ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+    if out.is_empty() && !err.is_empty() {
+        bail!("{}", String::from_utf8_lossy(&err).trim());
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
