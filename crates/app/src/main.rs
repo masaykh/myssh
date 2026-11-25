@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// GUI app in every build (no console window); `myssh iap …` attaches to the parent console itself.
+#![windows_subsystem = "windows"]
 
 mod files;
 mod profiles;
