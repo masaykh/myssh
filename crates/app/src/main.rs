@@ -511,10 +511,40 @@ impl App {
         }
     }
 
+    fn toggle_sidebar(&mut self) {
+        self.settings.sidebar_open = !self.settings.sidebar_open;
+        self.settings.save();
+    }
+
     fn sidebar(&mut self, ctx: &egui::Context) {
+        if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::B))) {
+            self.toggle_sidebar();
+        }
+        if !self.settings.sidebar_open {
+            // Collapsed: a thin strip with the essentials.
+            let mut expand = false;
+            egui::SidePanel::left("sessions-collapsed").resizable(false).exact_width(30.0).show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.vertical_centered(|ui| {
+                    expand = ui.button("⏵").on_hover_text("Show sessions (Ctrl+Shift+B)").clicked();
+                    if ui.button("➕").on_hover_text("New session").clicked() {
+                        self.editor = Some(Editor::new(None, Profile::default()));
+                    }
+                    if ui.button("⚙").on_hover_text("Settings").clicked() {
+                        self.settings_open = !self.settings_open;
+                    }
+                });
+            });
+            if expand {
+                self.toggle_sidebar();
+            }
+            return;
+        }
+        let mut collapse = false;
         egui::SidePanel::left("sessions").resizable(true).default_width(240.0).show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
+                collapse = ui.small_button("⏴").on_hover_text("Hide sessions (Ctrl+Shift+B)").clicked();
                 ui.heading("Sessions");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⚙").on_hover_text("Settings").clicked() {
@@ -624,6 +654,9 @@ impl App {
                 None => {}
             }
         });
+        if collapse {
+            self.toggle_sidebar();
+        }
     }
 
     fn editor_window(&mut self, ctx: &egui::Context) {
@@ -1174,7 +1207,7 @@ impl eframe::App for App {
                     });
                 }
                 None => {
-                    ui.weak("Double-click a session to connect. Ctrl+Tab switch · Ctrl+Shift+T duplicate · Ctrl+Shift+W close · Ctrl+Shift+E files · Ctrl+Shift+F find");
+                    ui.weak("Double-click a session to connect. Ctrl+Tab switch · Ctrl+Shift+T duplicate · Ctrl+Shift+W close · Ctrl+Shift+E files · Ctrl+Shift+F find · Ctrl+Shift+B sessions");
                 }
             });
         });

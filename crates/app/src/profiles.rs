@@ -199,6 +199,8 @@ pub struct Settings {
     pub theme: String,
     /// Reconnect automatically when a connection drops.
     pub auto_reconnect: bool,
+    /// Session list expanded (Ctrl+Shift+B toggles).
+    pub sidebar_open: bool,
 }
 
 impl Default for Settings {
@@ -211,6 +213,7 @@ impl Default for Settings {
             scheme: "Campbell".into(),
             theme: "system".into(),
             auto_reconnect: true,
+            sidebar_open: true,
         }
     }
 }
