@@ -2,7 +2,8 @@
 //! file round trip (upload dir → download → compare → delete).
 //!   cargo run -p session --example smoke -- <project> <zone> <instance> <key> [user]
 //! Set MYSSH_FORCE_SCP=1 to exercise the SCP fallback instead of SFTP.
-use session::{Cmd, ConnectSpec, Event, FileEvent, FileReq, Job, Transport};
+use session::{Cmd, ConnectSpec, Event, FileEvent, FileReq, Forward, ForwardKind, Job, Transport};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -46,7 +47,13 @@ fn main() {
         transport: Transport::Iap { project: a[0].clone(), zone: a[1].clone(), instance: a[2].clone(), port: 22, account: None },
         user: a.get(4).cloned().unwrap_or_default(),
         key_path: Some(a[3].clone().into()),
-        password: None,
+        use_agent: false,
+        forwards: vec![
+            Forward { kind: ForwardKind::Local, bind_port: 18022, host: "localhost".into(), port: 22, ..Default::default() },
+            Forward { kind: ForwardKind::Dynamic, bind_port: 18023, ..Default::default() },
+            Forward { kind: ForwardKind::Remote, bind_port: 18024, host: "127.0.0.1".into(), port: 18025, ..Default::default() },
+        ],
+        secrets: Arc::new(session::NoSecrets),
         known_hosts: kh,
         cols: 100,
         rows: 30,
@@ -57,6 +64,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&dl);
     std::fs::create_dir_all(&dl).unwrap();
 
+    remote_and_tunnel_checks(rt.handle(), &a);
     let (etx, erx) = std::sync::mpsc::channel();
     let tx = session::spawn(rt.handle(), spec, etx, Arc::new(|| {}));
     let cancel = Arc::new(AtomicBool::new(false));
@@ -75,6 +83,8 @@ fn main() {
                 eprintln!("[hostkey] {host} {fingerprint} -> accept");
                 let _ = reply.send(true);
             }
+            Event::Notice(n) => eprintln!("[notice] {n}"),
+            Event::Forwards(f) => eprintln!("[forwards] {f:?}"),
             Event::Prompt { title, reply, .. } => {
                 eprintln!("[prompt] {title} -> cancel");
                 let _ = reply.send(None);
@@ -83,6 +93,32 @@ fn main() {
                 out.extend_from_slice(&d);
                 if !started {
                     started = true;
+                    std::thread::spawn(forward_checks);
+                    // Second shell on the same connection.
+                    let (t2, r2) = tokio::sync::mpsc::unbounded_channel();
+                    let (e2, er2) = std::sync::mpsc::channel();
+                    tx.send(Cmd::NewShell { cmds: r2, events: e2, wake: Arc::new(|| {}), cols: 80, rows: 24 }).unwrap();
+                    std::thread::spawn(move || {
+                        let mut sent = false;
+                        let mut buf = Vec::new();
+                        for ev in er2 {
+                            match ev {
+                                Event::Data(d) => {
+                                    buf.extend_from_slice(&d);
+                                    if !sent {
+                                        sent = true;
+                                        t2.send(Cmd::Data(b"echo SHELL2:$((6*7)); exit\r".to_vec())).unwrap();
+                                    }
+                                }
+                                Event::Closed { error } => {
+                                    let ok = String::from_utf8_lossy(&buf).contains("SHELL2:42");
+                                    eprintln!("[shell2] closed {error:?}, output ok: {ok}");
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
                     tx.send(Cmd::Resize { cols: 120, rows: 40 }).unwrap();
                     tx.send(Cmd::Files(FileReq::List { path: String::new() })).unwrap();
                 }
@@ -116,7 +152,7 @@ fn main() {
                             ok = false;
                             eprintln!("[files] FAIL: delete did not remove the directory");
                         }
-                        tx.send(Cmd::Data(b"echo SMOKE:$(whoami)@$(hostname):$(tput cols)x$(tput lines); exit\r".to_vec())).unwrap();
+                        tx.send(Cmd::Data(b"echo REMOTEFWD > /dev/tcp/localhost/18024; echo SMOKE:$(whoami)@$(hostname):$(tput cols)x$(tput lines); exit\r".to_vec())).unwrap();
                     }
                 }
                 FileEvent::Progress { id, done, total, file } => eprintln!("[xfer {id}] {done}/{total} {file}"),
@@ -174,4 +210,81 @@ fn main() {
         println!("{}", &l[l.find("SMOKE:").unwrap()..]);
     }
     println!("FILES: {}", if ok { "OK" } else { "FAILED" });
+}
+
+/// Local forward and SOCKS5 proxy both reach the server's own sshd: expect an SSH banner.
+fn forward_checks() {
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let banner = |mut s: std::net::TcpStream| -> String {
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut b = [0u8; 64];
+        let n = s.read(&mut b).unwrap_or(0);
+        String::from_utf8_lossy(&b[..n]).lines().next().unwrap_or("").to_string()
+    };
+    match std::net::TcpStream::connect("127.0.0.1:18022") {
+        Ok(s) => eprintln!("[fwd L] {}", banner(s)),
+        Err(e) => eprintln!("[fwd L] FAIL {e}"),
+    }
+    let r = (|| -> std::io::Result<String> {
+        let mut s = std::net::TcpStream::connect("127.0.0.1:18023")?;
+        s.write_all(&[5, 1, 0])?;
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r)?;
+        let host = b"localhost";
+        let mut req = vec![5, 1, 0, 3, host.len() as u8];
+        req.extend_from_slice(host);
+        req.extend_from_slice(&22u16.to_be_bytes());
+        s.write_all(&req)?;
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep)?;
+        if rep[1] != 0 {
+            return Ok(format!("SOCKS error {}", rep[1]));
+        }
+        Ok(banner(s))
+    })();
+    eprintln!("[fwd D] {r:?}");
+}
+
+/// Remote forward target (server:18024 → here:18025) and an SSH-less IAP tunnel (here:18030 → instance:22).
+fn remote_and_tunnel_checks(rt: &tokio::runtime::Handle, a: &[String]) {
+    let l = std::net::TcpListener::bind("127.0.0.1:18025").unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = l.accept() {
+            let mut b = String::new();
+            let _ = s.read_to_string(&mut b);
+            eprintln!("[fwd R] received {:?}", b.trim());
+        }
+    });
+    let (etx, erx) = std::sync::mpsc::channel();
+    let spec = session::TunnelSpec {
+        project: a[0].clone(),
+        zone: a[1].clone(),
+        instance: a[2].clone(),
+        port: 22,
+        account: None,
+        listen: "127.0.0.1:18030".into(),
+    };
+    let tx = session::spawn_tunnel(rt, spec, etx, Arc::new(|| {}));
+    std::thread::spawn(move || {
+        for ev in erx {
+            match ev {
+                Event::Connected { .. } => {
+                    let mut s = std::net::TcpStream::connect("127.0.0.1:18030").unwrap();
+                    s.set_read_timeout(Some(std::time::Duration::from_secs(15))).unwrap();
+                    let mut b = [0u8; 64];
+                    let n = s.read(&mut b).unwrap_or(0);
+                    eprintln!("[tunnel] {}", String::from_utf8_lossy(&b[..n]).trim());
+                    drop(s);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    let _ = tx.send(Cmd::Close);
+                }
+                Event::Notice(n) => eprintln!("[tunnel] {n}"),
+                Event::Closed { error } => {
+                    eprintln!("[tunnel] stopped {error:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
 }

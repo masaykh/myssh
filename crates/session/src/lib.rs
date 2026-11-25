@@ -1,19 +1,23 @@
-//! SSH session: connect (direct TCP or Google IAP), authenticate, run an interactive shell.
+//! SSH session: connect (direct TCP or Google IAP), authenticate, run interactive shells.
 //!
-//! The UI talks to a session through two channels:
-//!  * [`Cmd`] (UI → session): keystrokes, resize, close
-//!  * [`Event`] (session → UI): output bytes, status, prompts that need a user answer
+//! The UI talks to each shell (tab) through two channels:
+//!  * [`Cmd`] (UI ➡ session): keystrokes, resize, file requests, "open another shell", close
+//!  * [`Event`] (session ➡ UI): output bytes, status, prompts that need a user answer
+//!
+//! One connection can carry several shells ([`Cmd::NewShell`]); it is closed when the last one ends.
 
 pub use russh;
 
 mod files;
+mod forward;
 mod scp;
 pub use files::{basename, join, parent, EntryKind, FileEvent, FileReq, Job, RemoteEntry};
+pub use forward::{Forward, ForwardKind};
 
 use anyhow::{anyhow, bail, Context, Result};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{self, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
-use russh::{ChannelMsg, MethodKind};
+use russh::{ChannelMsg, MethodKind, MethodSet};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,26 +42,47 @@ impl Transport {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Saved credentials (passwords, key passphrases). Names look like `password:<user>`, `passphrase:<key path>`.
+pub trait Secrets: Send + Sync {
+    fn get(&self, name: &str) -> Option<String>;
+    /// `None` forgets.
+    fn set(&self, name: &str, value: Option<&str>);
+}
+
+/// Never remembers anything.
+pub struct NoSecrets;
+impl Secrets for NoSecrets {
+    fn get(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn set(&self, _: &str, _: Option<&str>) {}
+}
+
+#[derive(Clone)]
 pub struct ConnectSpec {
     pub transport: Transport,
-    /// Empty + IAP + key on an OS Login VM → username comes from the OS Login profile.
+    /// Empty + IAP + key on an OS Login VM ➡ username comes from the OS Login profile.
     pub user: String,
     pub key_path: Option<PathBuf>,
-    /// Saved password (otherwise asked for if the server wants one).
-    pub password: Option<String>,
+    /// Try keys from Pageant / the OpenSSH agent.
+    pub use_agent: bool,
+    pub forwards: Vec<Forward>,
+    pub secrets: Arc<dyn Secrets>,
     pub known_hosts: PathBuf,
     pub cols: u16,
     pub rows: u16,
 }
 
-/// UI → session.
-#[derive(Debug)]
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// UI ➡ session (one per shell/tab).
 pub enum Cmd {
     Data(Vec<u8>),
     Resize { cols: u16, rows: u16 },
     /// File browser / transfer request (opens SFTP on first use).
     Files(FileReq),
+    /// Open another shell on this connection (duplicate tab), talking over the given channels.
+    NewShell { cmds: mpsc::UnboundedReceiver<Cmd>, events: std::sync::mpsc::Sender<Event>, wake: Wake, cols: u16, rows: u16 },
     Close,
 }
 
@@ -68,39 +93,46 @@ pub struct PromptField {
     pub echo: bool,
 }
 
-/// Session → UI.
+#[derive(Debug, Clone)]
+pub struct PromptReply {
+    pub values: Vec<String>,
+    /// User ticked "remember" (only offered when the prompt allows it).
+    pub remember: bool,
+}
+
+/// Session ➡ UI.
 pub enum Event {
     Status(String),
+    /// Informational line for the terminal that should not replace the status.
+    Notice(String),
     Connected { user: String },
     Data(Vec<u8>),
     /// Ask the user something (passwords, passphrases, MFA). `None` reply = cancel.
-    Prompt { title: String, instructions: String, fields: Vec<PromptField>, reply: oneshot::Sender<Option<Vec<String>>> },
+    Prompt { title: String, instructions: String, fields: Vec<PromptField>, can_remember: bool, reply: oneshot::Sender<Option<PromptReply>> },
     /// First connection to this host: accept and remember its key?
     HostKeyUnknown { host: String, fingerprint: String, reply: oneshot::Sender<bool> },
+    /// Active port forwards on this connection.
+    Forwards(Vec<String>),
     Files(FileEvent),
     Closed { error: Option<String> },
 }
 
-/// Spawn a session on the tokio runtime. `wake` is called after each event so the UI can repaint.
-pub fn spawn(
-    rt: &tokio::runtime::Handle,
-    spec: ConnectSpec,
-    events: std::sync::mpsc::Sender<Event>,
-    wake: Arc<dyn Fn() + Send + Sync>,
-) -> mpsc::UnboundedSender<Cmd> {
+/// Spawn a connection with its first shell on the tokio runtime. `wake` is called after each event so the UI can repaint.
+pub fn spawn(rt: &tokio::runtime::Handle, spec: ConnectSpec, events: std::sync::mpsc::Sender<Event>, wake: Wake) -> mpsc::UnboundedSender<Cmd> {
     let (tx, rx) = mpsc::unbounded_channel();
     rt.spawn(async move {
         let ev = Emitter { tx: events, wake };
-        let res = run(spec, rx, &ev).await;
-        ev.send(Event::Closed { error: res.err().map(|e| format!("{e:#}")) });
+        if let Err(e) = run(spec, rx, &ev).await {
+            ev.send(Event::Closed { error: Some(format!("{e:#}")) });
+        }
     });
     tx
 }
 
 #[derive(Clone)]
-struct Emitter {
+pub(crate) struct Emitter {
     tx: std::sync::mpsc::Sender<Event>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+    wake: Wake,
 }
 
 impl Emitter {
@@ -111,9 +143,9 @@ impl Emitter {
     fn status(&self, s: impl Into<String>) {
         self.send(Event::Status(s.into()));
     }
-    async fn prompt(&self, title: &str, instructions: &str, fields: Vec<PromptField>) -> Option<Vec<String>> {
+    async fn prompt(&self, title: &str, instructions: &str, fields: Vec<PromptField>, can_remember: bool) -> Option<PromptReply> {
         let (reply, rx) = oneshot::channel();
-        self.send(Event::Prompt { title: title.into(), instructions: instructions.into(), fields, reply });
+        self.send(Event::Prompt { title: title.into(), instructions: instructions.into(), fields, can_remember, reply });
         rx.await.ok().flatten()
     }
 }
@@ -123,6 +155,7 @@ struct Handler {
     port: u16,
     known_hosts: PathBuf,
     ev: Emitter,
+    remote_fwds: forward::RemoteMap,
 }
 
 impl client::Handler for Handler {
@@ -146,8 +179,7 @@ impl client::Handler for Handler {
                     reply,
                 });
                 if rx.await.unwrap_or(false) {
-                    keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts)
-                        .context("saving host key")?;
+                    keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, &self.known_hosts).context("saving host key")?;
                     Ok(true)
                 } else {
                     bail!("host key rejected")
@@ -163,11 +195,36 @@ impl client::Handler for Handler {
             Err(e) => Err(e.into()),
         }
     }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        forward::handle_forwarded(&self.remote_fwds, channel, connected_port, reply).await;
+        Ok(())
+    }
 }
 
-async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter) -> Result<()> {
+type Conn = Arc<client::Handle<Handler>>;
+
+/// Request to open a shell, routed from any shell task to the connection task.
+struct ShellReq {
+    cmds: mpsc::UnboundedReceiver<Cmd>,
+    ev: Emitter,
+    cols: u16,
+    rows: u16,
+}
+
+async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter) -> Result<()> {
     let (kh_host, kh_port) = spec.transport.host_key_name();
-    let handler = Handler { host: kh_host, port: kh_port, known_hosts: spec.known_hosts.clone(), ev: ev.clone() };
+    let remote_fwds: forward::RemoteMap = Default::default();
+    let handler = Handler { host: kh_host, port: kh_port, known_hosts: spec.known_hosts.clone(), ev: ev.clone(), remote_fwds: remote_fwds.clone() };
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 4,
@@ -177,7 +234,7 @@ async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emi
 
     let mut user = spec.user.clone();
     let key = match &spec.key_path {
-        Some(p) => Some(load_key(p, ev).await?),
+        Some(p) => Some(load_key(p, &*spec.secrets, ev).await?),
         None => None,
     };
 
@@ -207,14 +264,63 @@ async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emi
     }
 
     ev.status(format!("Authenticating as {user}…"));
-    authenticate(&mut handle, &user, key, spec.password.clone(), ev).await?;
+    authenticate(&mut handle, &user, key, spec.use_agent, &*spec.secrets, ev).await?;
     ev.send(Event::Connected { user: user.clone() });
-    let handle = Arc::new(handle);
-    let mut files_tx: Option<mpsc::UnboundedSender<FileReq>> = None;
+    let handle: Conn = Arc::new(handle);
 
-    let mut ch = handle.channel_open_session().await?;
-    ch.request_pty(false, "xterm-256color", spec.cols.into(), spec.rows.into(), 0, 0, &[]).await?;
+    // Port forwards live as long as the connection.
+    let mut fwd_tasks = Vec::new();
+    if !spec.forwards.is_empty() {
+        let mut active = Vec::new();
+        for f in &spec.forwards {
+            match forward::start(&handle, &remote_fwds, f, &mut fwd_tasks).await {
+                Ok(d) => active.push(d),
+                Err(e) => ev.send(Event::Notice(format!("⚠ forward {}: {e:#}", f.describe()))),
+            }
+        }
+        ev.send(Event::Forwards(active));
+    }
+
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ShellReq>();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<()>();
+    let start_shell = |req: ShellReq| {
+        let (handle, ctl, done) = (handle.clone(), ctl_tx.clone(), done_tx.clone());
+        tokio::spawn(async move {
+            let ev = req.ev.clone();
+            let res = shell(handle.clone(), ctl, req).await;
+            let error = match res {
+                Err(e) => Some(format!("{e:#}")),
+                Ok(()) if handle.is_closed() => Some("connection lost".into()),
+                Ok(()) => None,
+            };
+            ev.send(Event::Closed { error });
+            let _ = done.send(());
+        });
+    };
+    start_shell(ShellReq { cmds, ev: ev.clone(), cols: spec.cols, rows: spec.rows });
+    let mut live = 1usize;
+    while live > 0 {
+        tokio::select! {
+            Some(()) = done_rx.recv() => live -= 1,
+            Some(req) = ctl_rx.recv() => {
+                live += 1;
+                start_shell(req);
+            }
+        }
+    }
+    for t in fwd_tasks {
+        t.abort();
+    }
+    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
+    Ok(())
+}
+
+async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq) -> Result<()> {
+    let ShellReq { mut cmds, ev, cols, rows } = req;
+    let mut ch = handle.channel_open_session().await.context("opening shell channel")?;
+    ch.request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
     ch.request_shell(false).await?;
+    let mut files_tx: Option<mpsc::UnboundedSender<FileReq>> = None;
 
     loop {
         tokio::select! {
@@ -236,6 +342,11 @@ async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emi
                     });
                     let _ = tx.send(req);
                 }
+                Some(Cmd::NewShell { cmds, events, wake, cols, rows }) => {
+                    let new_ev = Emitter { tx: events, wake };
+                    new_ev.send(Event::Connected { user: String::new() });
+                    let _ = ctl.send(ShellReq { cmds, ev: new_ev, cols, rows });
+                }
                 Some(Cmd::Close) | None => {
                     let _ = ch.eof().await;
                     break;
@@ -243,26 +354,43 @@ async fn run(spec: ConnectSpec, mut cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emi
             }
         }
     }
-    let _ = handle.disconnect(russh::Disconnect::ByApplication, "", "en").await;
     Ok(())
 }
 
-async fn load_key(path: &PathBuf, ev: &Emitter) -> Result<Arc<keys::PrivateKey>> {
+async fn load_key(path: &PathBuf, secrets: &dyn Secrets, ev: &Emitter) -> Result<Arc<keys::PrivateKey>> {
     let text = std::fs::read_to_string(path).with_context(|| format!("reading key {}", path.display()))?;
     match keys::decode_secret_key(&text, None) {
         Ok(k) => Ok(Arc::new(k)),
-        Err(keys::Error::KeyIsEncrypted) => loop {
-            let Some(ans) = ev
-                .prompt("Key passphrase", &path.display().to_string(), vec![PromptField { label: "Passphrase".into(), echo: false }])
-                .await
-            else {
-                bail!("cancelled");
-            };
-            match keys::decode_secret_key(&text, Some(&ans[0])) {
-                Ok(k) => return Ok(Arc::new(k)),
-                Err(e) => ev.status(format!("Wrong passphrase ({e})")),
+        Err(keys::Error::KeyIsEncrypted) => {
+            let name = format!("passphrase:{}", path.display());
+            if let Some(saved) = secrets.get(&name) {
+                match keys::decode_secret_key(&text, Some(&saved)) {
+                    Ok(k) => return Ok(Arc::new(k)),
+                    Err(_) => {
+                        ev.status("Saved passphrase no longer works");
+                        secrets.set(&name, None);
+                    }
+                }
             }
-        },
+            loop {
+                let Some(ans) = ev
+                    .prompt("Key passphrase", &path.display().to_string(), vec![PromptField { label: "Passphrase".into(), echo: false }], true)
+                    .await
+                else {
+                    bail!("cancelled");
+                };
+                let pass = ans.values.into_iter().next().unwrap_or_default();
+                match keys::decode_secret_key(&text, Some(&pass)) {
+                    Ok(k) => {
+                        if ans.remember {
+                            secrets.set(&name, Some(&pass));
+                        }
+                        return Ok(Arc::new(k));
+                    }
+                    Err(e) => ev.status(format!("Wrong passphrase ({e})")),
+                }
+            }
+        }
         Err(e) => Err(anyhow!("cannot read key {}: {e}", path.display())),
     }
 }
@@ -289,15 +417,89 @@ async fn os_login_user(
     Ok(r.username)
 }
 
+/// Outcome of one auth method: success, or the methods the server still accepts.
+enum Step {
+    Done,
+    Remaining(Option<MethodSet>),
+}
+
+async fn agent_keys<S, H>(handle: &mut client::Handle<H>, user: &str, mut agent: keys::agent::client::AgentClient<S>, ev: &Emitter) -> Result<Step>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    H: client::Handler,
+{
+    let ids = agent.request_identities().await?;
+    if ids.is_empty() {
+        return Ok(Step::Remaining(None));
+    }
+    let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
+    let mut remaining = None;
+    for id in ids {
+        let key = id.public_key().into_owned();
+        let hash = if key.algorithm().is_rsa() { rsa_hash } else { None };
+        match handle.authenticate_publickey_with(user, key, hash, &mut agent).await {
+            Ok(AuthResult::Success) => return Ok(Step::Done),
+            Ok(AuthResult::Failure { remaining_methods, .. }) => {
+                let more = remaining_methods.contains(&MethodKind::PublicKey);
+                remaining = Some(remaining_methods);
+                if !more {
+                    break;
+                }
+            }
+            Err(e) => {
+                ev.status(format!("Agent signing failed: {e}"));
+                break;
+            }
+        }
+    }
+    Ok(Step::Remaining(remaining))
+}
+
+/// Try the OpenSSH agent and Pageant (Windows) or $SSH_AUTH_SOCK (Unix).
+async fn try_agent<H: client::Handler>(handle: &mut client::Handle<H>, user: &str, ev: &Emitter) -> Result<Step> {
+    #[allow(unused_mut)]
+    let mut remaining = None;
+    #[cfg(windows)]
+    {
+        use keys::agent::client::AgentClient;
+        if let Ok(Ok(a)) = tokio::time::timeout(Duration::from_secs(2), AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")).await {
+            ev.status("Trying keys from the OpenSSH agent…");
+            match agent_keys(handle, user, a, ev).await? {
+                Step::Done => return Ok(Step::Done),
+                Step::Remaining(r) => remaining = r.or(remaining),
+            }
+        }
+        if let Ok(Ok(a)) = tokio::time::timeout(Duration::from_secs(2), AgentClient::connect_pageant()).await {
+            match agent_keys(handle, user, a, ev).await {
+                Ok(Step::Done) => return Ok(Step::Done),
+                Ok(Step::Remaining(r)) => remaining = r.or(remaining),
+                Err(e) => tracing::debug!("pageant: {e}"),
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(a) = keys::agent::client::AgentClient::connect_env().await {
+            ev.status("Trying keys from the SSH agent…");
+            match agent_keys(handle, user, a, ev).await? {
+                Step::Done => return Ok(Step::Done),
+                Step::Remaining(r) => remaining = r,
+            }
+        }
+    }
+    Ok(Step::Remaining(remaining))
+}
+
 async fn authenticate<H: client::Handler>(
     handle: &mut client::Handle<H>,
     user: &str,
     key: Option<Arc<keys::PrivateKey>>,
-    mut password: Option<String>,
+    use_agent: bool,
+    secrets: &dyn Secrets,
     ev: &Emitter,
 ) -> Result<()> {
-    let mut methods: Option<russh::MethodSet> = None;
-    let allowed = |m: &Option<russh::MethodSet>, k: MethodKind| m.as_ref().map(|s| s.contains(&k)).unwrap_or(true);
+    let mut methods: Option<MethodSet> = None;
+    let allowed = |m: &Option<MethodSet>, k: MethodKind| m.as_ref().map(|s| s.contains(&k)).unwrap_or(true);
 
     if let Some(key) = key {
         let hash = handle.best_supported_rsa_hash().await?.flatten();
@@ -310,22 +512,40 @@ async fn authenticate<H: client::Handler>(
         }
     }
 
+    if use_agent && allowed(&methods, MethodKind::PublicKey) {
+        match try_agent(handle, user, ev).await {
+            Ok(Step::Done) => return Ok(()),
+            Ok(Step::Remaining(Some(m))) => methods = Some(m),
+            Ok(Step::Remaining(None)) => {}
+            Err(e) => tracing::info!("agent: {e:#}"),
+        }
+    }
+
     if allowed(&methods, MethodKind::Password) {
-        for attempt in 0..3 {
-            let pw = match password.take() {
-                Some(p) if attempt == 0 => p,
-                _ => match ev
-                    .prompt("Password", &format!("{user}"), vec![PromptField { label: "Password".into(), echo: false }])
-                    .await
-                {
-                    Some(a) => a.into_iter().next().unwrap_or_default(),
+        let name = format!("password:{user}");
+        let mut saved = secrets.get(&name);
+        for _ in 0..4 {
+            let (pw, remember, from_store) = match saved.take() {
+                Some(p) => (p, false, true),
+                None => match ev.prompt("Password", user, vec![PromptField { label: "Password".into(), echo: false }], true).await {
+                    Some(a) => (a.values.into_iter().next().unwrap_or_default(), a.remember, false),
                     None => bail!("cancelled"),
                 },
             };
-            match handle.authenticate_password(user, pw).await? {
-                AuthResult::Success => return Ok(()),
+            match handle.authenticate_password(user, pw.clone()).await? {
+                AuthResult::Success => {
+                    if remember {
+                        secrets.set(&name, Some(&pw));
+                    }
+                    return Ok(());
+                }
                 AuthResult::Failure { remaining_methods, .. } => {
-                    ev.status("Wrong password");
+                    if from_store {
+                        ev.status("Saved password was rejected");
+                        secrets.set(&name, None);
+                    } else {
+                        ev.status("Wrong password");
+                    }
                     let no_pw = !remaining_methods.contains(&MethodKind::Password);
                     methods = Some(remaining_methods);
                     if no_pw {
@@ -351,7 +571,7 @@ async fn authenticate<H: client::Handler>(
                     } else {
                         let fields = prompts.iter().map(|p| PromptField { label: p.prompt.clone(), echo: p.echo }).collect();
                         let title = if name.is_empty() { "Authentication".to_string() } else { name };
-                        ev.prompt(&title, &instructions, fields).await.ok_or_else(|| anyhow!("cancelled"))?
+                        ev.prompt(&title, &instructions, fields, false).await.ok_or_else(|| anyhow!("cancelled"))?.values
                     };
                     resp = handle.authenticate_keyboard_interactive_respond(answers).await?;
                 }
@@ -359,8 +579,71 @@ async fn authenticate<H: client::Handler>(
         }
     }
 
-    let offered: Vec<String> = methods
-        .map(|m| m.iter().map(|k| format!("{k:?}")).collect())
-        .unwrap_or_default();
+    let offered: Vec<String> = methods.map(|m| m.iter().map(|k| format!("{k:?}")).collect()).unwrap_or_default();
     bail!("authentication failed (server accepts: {})", if offered.is_empty() { "?".into() } else { offered.join(", ") })
+}
+
+// ───────────────────────────── IAP tunnel (no SSH) ─────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct TunnelSpec {
+    pub project: String,
+    pub zone: String,
+    pub instance: String,
+    pub port: u16,
+    pub account: Option<String>,
+    /// e.g. 127.0.0.1:3389
+    pub listen: String,
+}
+
+/// Local port ➡ IAP ➡ instance:port, like `gcloud compute start-iap-tunnel`. Events: Status/Notice/Connected/Forwards/Closed.
+pub fn spawn_tunnel(rt: &tokio::runtime::Handle, spec: TunnelSpec, events: std::sync::mpsc::Sender<Event>, wake: Wake) -> mpsc::UnboundedSender<Cmd> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
+    rt.spawn(async move {
+        let ev = Emitter { tx: events, wake };
+        let res: Result<()> = async {
+            let tokens = Arc::new(iap::TokenProvider::new(spec.account.clone(), None)?);
+            ev.status("Getting access token…");
+            tokens.token().await?;
+            let listener = tokio::net::TcpListener::bind(spec.listen.as_str()).await.with_context(|| format!("cannot listen on {}", spec.listen))?;
+            let addr = listener.local_addr()?;
+            let target = iap::Target::instance(&spec.project, &spec.zone, &spec.instance, spec.port);
+            ev.send(Event::Connected { user: String::new() });
+            ev.send(Event::Notice(format!("Listening on {addr} ➡ {}/{}:{} via IAP", spec.zone, spec.instance, spec.port)));
+            ev.send(Event::Forwards(vec![format!("{addr} ➡ {}:{}", spec.instance, spec.port)]));
+            let mut n = 0u64;
+            loop {
+                tokio::select! {
+                    acc = listener.accept() => {
+                        let (mut sock, peer) = acc?;
+                        n += 1;
+                        let id = n;
+                        let (target, tokens, ev) = (target.clone(), tokens.clone(), ev.clone());
+                        tokio::spawn(async move {
+                            ev.send(Event::Notice(format!("#{id} {peer}: connecting…")));
+                            match iap::connect(target, tokens).await {
+                                Ok(mut tun) => {
+                                    let _ = sock.set_nodelay(true);
+                                    ev.send(Event::Notice(format!("#{id} open")));
+                                    match tokio::io::copy_bidirectional(&mut sock, &mut tun).await {
+                                        Ok((up, down)) => ev.send(Event::Notice(format!("#{id} closed (sent {up} B, received {down} B)"))),
+                                        Err(e) => ev.send(Event::Notice(format!("#{id} closed: {e}"))),
+                                    }
+                                }
+                                Err(e) => ev.send(Event::Notice(format!("#{id} ✖ {e:#}"))),
+                            }
+                        });
+                    }
+                    cmd = rx.recv() => match cmd {
+                        Some(Cmd::Close) | None => break,
+                        _ => {}
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        ev.send(Event::Closed { error: res.err().map(|e| format!("{e:#}")) });
+    });
+    tx
 }

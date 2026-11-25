@@ -1,6 +1,7 @@
-//! Saved connection profiles: `%APPDATA%\myssh\profiles.toml`.
+//! Saved connection profiles: `%APPDATA%\myssh\profiles.toml`; app settings: `settings.toml`.
 
 use serde::{Deserialize, Serialize};
+use session::Forward;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -9,15 +10,22 @@ pub enum Kind {
     #[default]
     Direct,
     Iap,
+    /// IAP TCP tunnel to any port, no SSH (`gcloud compute start-iap-tunnel`).
+    Tunnel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
+    /// Stable identifier (vault entries are keyed by it, so renaming keeps saved passwords).
+    pub id: String,
     pub name: String,
+    /// Sidebar folder; empty = top level.
+    pub group: String,
     pub kind: Kind,
     // Direct
     pub host: String,
+    /// SSH port, or the instance port for tunnels.
     pub port: u16,
     // IAP
     pub project: String,
@@ -25,17 +33,25 @@ pub struct Profile {
     pub instance: String,
     /// gcloud account; empty = gcloud's active account.
     pub account: String,
+    // Tunnel
+    pub local_port: u16,
     // Auth
     /// Empty + IAP + key = take the username from OS Login.
     pub user: String,
     /// Private key (.pem / OpenSSH / .ppk); empty = password / keyboard-interactive only.
     pub key_path: String,
+    /// Try keys from Pageant / the Windows OpenSSH agent.
+    pub use_agent: bool,
+    #[serde(rename = "forward")]
+    pub forwards: Vec<Forward>,
 }
 
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: String::new(),
+            group: String::new(),
             kind: Kind::Direct,
             host: String::new(),
             port: 22,
@@ -43,23 +59,48 @@ impl Default for Profile {
             zone: String::new(),
             instance: String::new(),
             account: String::new(),
+            local_port: 0,
             user: String::new(),
             key_path: String::new(),
+            use_agent: true,
+            forwards: Vec::new(),
         }
     }
 }
 
+pub fn new_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    format!("{:016x}", h.finish())
+}
+
 impl Profile {
+    fn account(&self) -> Option<String> {
+        Some(self.account.trim().to_string()).filter(|a| !a.is_empty())
+    }
+
     pub fn transport(&self) -> session::Transport {
         match self.kind {
             Kind::Direct => session::Transport::Direct { host: self.host.trim().into(), port: self.port },
-            Kind::Iap => session::Transport::Iap {
+            Kind::Iap | Kind::Tunnel => session::Transport::Iap {
                 project: self.project.trim().into(),
                 zone: self.zone.trim().into(),
                 instance: self.instance.trim().into(),
                 port: self.port,
-                account: Some(self.account.trim().to_string()).filter(|a| !a.is_empty()),
+                account: self.account(),
             },
+        }
+    }
+
+    pub fn tunnel(&self) -> session::TunnelSpec {
+        session::TunnelSpec {
+            project: self.project.trim().into(),
+            zone: self.zone.trim().into(),
+            instance: self.instance.trim().into(),
+            port: self.port,
+            account: self.account(),
+            listen: format!("127.0.0.1:{}", self.local_port),
         }
     }
 
@@ -68,6 +109,7 @@ impl Profile {
         match self.kind {
             Kind::Direct => format!("{user}{}:{}", self.host, self.port),
             Kind::Iap => format!("{user}{} (IAP {}/{})", self.instance, self.project, self.zone),
+            Kind::Tunnel => format!("localhost:{} ➡ {}:{} (IAP {}/{})", self.local_port, self.instance, self.port, self.project, self.zone),
         }
     }
 
@@ -75,16 +117,22 @@ impl Profile {
         if self.name.trim().is_empty() {
             return Err("name is required".into());
         }
+        let iap_missing = self.project.trim().is_empty() || self.zone.trim().is_empty() || self.instance.trim().is_empty();
         match self.kind {
-            Kind::Direct if self.host.trim().is_empty() => Err("host is required".into()),
-            Kind::Iap if self.project.trim().is_empty() || self.zone.trim().is_empty() || self.instance.trim().is_empty() => {
-                Err("project, zone and instance are required".into())
-            }
+            Kind::Direct if self.host.trim().is_empty() => return Err("host is required".into()),
+            Kind::Iap | Kind::Tunnel if iap_missing => return Err("project, zone and instance are required".into()),
             Kind::Iap if self.user.trim().is_empty() && self.key_path.trim().is_empty() => {
-                Err("set a username, or a key so the username can come from OS Login".into())
+                return Err("set a username, or a key so the username can come from OS Login".into())
             }
-            _ => Ok(()),
+            Kind::Tunnel if self.local_port == 0 => return Err("local port is required".into()),
+            _ => {}
         }
+        if self.kind != Kind::Tunnel {
+            for f in &self.forwards {
+                f.validate()?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -104,7 +152,7 @@ pub fn data_dir() -> PathBuf {
 
 pub fn load() -> Vec<Profile> {
     let path = data_dir().join("profiles.toml");
-    match std::fs::read_to_string(&path) {
+    let mut profiles = match std::fs::read_to_string(&path) {
         Ok(text) => match toml::from_str::<File>(&text) {
             Ok(f) => f.profiles,
             Err(e) => {
@@ -113,7 +161,19 @@ pub fn load() -> Vec<Profile> {
             }
         },
         Err(_) => Vec::new(),
+    };
+    // Profiles from before ids existed.
+    let mut changed = false;
+    for p in &mut profiles {
+        if p.id.is_empty() {
+            p.id = new_id();
+            changed = true;
+        }
     }
+    if changed {
+        let _ = save(&profiles);
+    }
+    profiles
 }
 
 pub fn save(profiles: &[Profile]) -> std::io::Result<()> {
@@ -143,10 +203,7 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        std::fs::read_to_string(data_dir().join("settings.toml"))
-            .ok()
-            .and_then(|t| toml::from_str(&t).ok())
-            .unwrap_or_default()
+        std::fs::read_to_string(data_dir().join("settings.toml")).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
     }
 
     pub fn save(&self) {
@@ -158,5 +215,22 @@ impl Settings {
                 let _ = std::fs::rename(tmp, dir.join("settings.toml"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn roundtrip_with_forwards() {
+        let mut p = Profile { name: "x".into(), host: "h".into(), id: new_id(), ..Default::default() };
+        p.forwards.push(Forward { kind: session::ForwardKind::Dynamic, bind_port: 1080, ..Default::default() });
+        let text = toml::to_string_pretty(&File { profiles: vec![p.clone()] }).unwrap();
+        let back: File = toml::from_str(&text).unwrap();
+        assert_eq!(back.profiles[0].forwards, p.forwards);
+        assert_eq!(back.profiles[0].id, p.id);
+        // Old files without the new fields still load with defaults.
+        let old: File = toml::from_str("[[profile]]\nname = \"a\"\nkind = \"iap\"\n").unwrap();
+        assert!(old.profiles[0].use_agent && old.profiles[0].forwards.is_empty());
     }
 }
