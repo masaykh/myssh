@@ -192,12 +192,26 @@ pub struct Settings {
     /// Where downloads go.
     pub download_dir: PathBuf,
     pub show_hidden: bool,
+    pub font_size: f32,
+    /// Terminal color scheme name (see term::SCHEMES).
+    pub scheme: String,
+    /// "system", "dark" or "light".
+    pub theme: String,
+    /// Reconnect automatically when a connection drops.
+    pub auto_reconnect: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_default();
-        Self { download_dir: home.join("Downloads"), show_hidden: false }
+        Self {
+            download_dir: home.join("Downloads"),
+            show_hidden: false,
+            font_size: 14.0,
+            scheme: "Campbell".into(),
+            theme: "system".into(),
+            auto_reconnect: true,
+        }
     }
 }
 

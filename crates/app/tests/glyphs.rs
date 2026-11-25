@@ -3,7 +3,7 @@ use eframe::egui;
 
 #[test]
 fn ui_symbols_are_in_bundled_fonts() {
-    let files = ["src/main.rs", "src/files.rs", "src/profiles.rs", "../session/src/lib.rs", "../session/src/forward.rs", "../session/src/files.rs", "../session/src/scp.rs"];
+    let files = ["src/main.rs", "src/files.rs", "src/profiles.rs", "src/picker.rs", "src/term.rs", "../session/src/lib.rs", "../session/src/forward.rs", "../session/src/files.rs", "../session/src/scp.rs"];
     let mut used = String::new();
     for f in files {
         let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();

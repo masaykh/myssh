@@ -2,6 +2,7 @@
 
 mod files;
 mod profiles;
+mod picker;
 mod term;
 mod vault;
 
@@ -11,6 +12,7 @@ use session::{Cmd, Event, Forward, ForwardKind, PromptReply};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 fn main() {
@@ -110,6 +112,26 @@ struct Tab {
     forwards: Vec<String>,
     /// Second shell on another tab's connection.
     shared: bool,
+    find: Option<FindUi>,
+    /// Auto-reconnect bookkeeping.
+    ever_connected: bool,
+    attempts: u32,
+    retry_at: Option<Instant>,
+}
+
+struct FindUi {
+    query: String,
+    result: Option<term::FindResult>,
+    focus: bool,
+}
+
+const RETRY_DELAYS: [u64; 5] = [2, 5, 10, 20, 30];
+
+/// Errors where retrying cannot help.
+fn is_fatal(e: &str) -> bool {
+    ["authentication", "cancelled", "host key", "HOST KEY", "no username", "cannot read key", "cannot listen", "does not use OS Login", "required"]
+        .iter()
+        .any(|s| e.contains(s))
 }
 
 impl Tab {
@@ -123,7 +145,7 @@ impl Tab {
     }
 
     /// Drain session events.
-    fn pump(&mut self) {
+    fn pump(&mut self, auto_reconnect: bool) {
         loop {
             match self.rx.try_recv() {
                 Ok(Event::Data(d)) => self.term.feed(&d),
@@ -140,6 +162,8 @@ impl Tab {
                 Ok(Event::Forwards(f)) => self.forwards = f,
                 Ok(Event::Connected { user }) => {
                     self.state = TabState::Connected;
+                    self.ever_connected = true;
+                    self.attempts = 0;
                     self.status = if self.is_tunnel() {
                         "tunnel listening".into()
                     } else if user.is_empty() {
@@ -159,9 +183,11 @@ impl Tab {
                 }
                 Ok(Event::Closed { error }) => {
                     self.state = TabState::Closed;
+                    // Undo modes a dead program may have left on (mouse reporting, alt screen, app keys).
+                    self.term.feed(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?2004l\x1b[?1l\x1b[?1049l\x1b[?25h\x1b[0m");
                     self.forwards.clear();
                     self.files.on_disconnect();
-                    match error {
+                    match &error {
                         Some(e) => {
                             self.write_note("31", &format!("\r\n✖ {e}"));
                             self.status = format!("error: {e}");
@@ -171,7 +197,20 @@ impl Tab {
                             self.status = "closed".into();
                         }
                     }
-                    self.write_note("90", "Press Enter or click Reconnect to connect again.");
+                    // Unexpected drop of a session that worked before: retry with backoff.
+                    let retry = auto_reconnect
+                        && self.ever_connected
+                        && error.as_deref().is_some_and(|e| !is_fatal(e))
+                        && (self.attempts as usize) < RETRY_DELAYS.len();
+                    if retry {
+                        let delay = RETRY_DELAYS[self.attempts as usize];
+                        self.attempts += 1;
+                        self.retry_at = Some(Instant::now() + Duration::from_secs(delay));
+                        self.write_note("33", &format!("Reconnecting in {delay}s (attempt {}/{}). Esc cancels, Enter reconnects now.", self.attempts, RETRY_DELAYS.len()));
+                        self.status = format!("reconnecting in {delay}s");
+                    } else {
+                        self.write_note("90", "Press Enter or click Reconnect to connect again.");
+                    }
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
             }
@@ -223,6 +262,10 @@ struct App {
     settings: Settings,
     /// Profiles named on the command line, opened on the first frame.
     startup: Vec<String>,
+    settings_open: bool,
+    picker: Option<picker::Picker>,
+    zoom_pending: bool,
+    applied_theme: String,
 }
 
 impl App {
@@ -241,6 +284,10 @@ impl App {
             accounts: iap::list_accounts(),
             settings: Settings::load(),
             startup,
+            settings_open: false,
+            picker: None,
+            zoom_pending: false,
+            applied_theme: String::new(),
         }
     }
 
@@ -285,6 +332,10 @@ impl App {
             files: files::FilePane::new(self.settings.show_hidden),
             forwards: Vec::new(),
             shared,
+            find: None,
+            ever_connected: false,
+            attempts: 0,
+            retry_at: None,
         });
         self.next_id += 1;
         self.active = self.tabs.len() - 1;
@@ -337,6 +388,7 @@ impl App {
         t.status = "connecting".into();
         t.want_focus = true;
         t.shared = false;
+        t.retry_at = None;
     }
 
     fn close_tab(&mut self, i: usize) {
@@ -369,17 +421,64 @@ impl App {
         let prev = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
         let close = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::W);
         let dup = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::T);
-        let files = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::F);
-        let (n, p, c, d, f) = ctx.input_mut(|i| {
+        let files = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::E);
+        let find = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::F);
+        let (n, p, c, d, f, fnd) = ctx.input_mut(|i| {
             // Order matters: Ctrl+Shift+Tab must be consumed before Ctrl+Tab.
             let p = i.consume_shortcut(&prev);
             let n = i.consume_shortcut(&next);
-            (n, p, i.consume_shortcut(&close), i.consume_shortcut(&dup), i.consume_shortcut(&files))
+            (n, p, i.consume_shortcut(&close), i.consume_shortcut(&dup), i.consume_shortcut(&files), i.consume_shortcut(&find))
         });
         if f {
             if let Some(t) = self.tabs.get_mut(self.active).filter(|t| !t.is_tunnel()) {
                 t.files.open = !t.files.open;
                 t.want_focus = !t.files.open;
+            }
+        }
+        if fnd {
+            if let Some(t) = self.tabs.get_mut(self.active) {
+                match &mut t.find {
+                    Some(f) => f.focus = true,
+                    None => t.find = Some(FindUi { query: String::new(), result: None, focus: true }),
+                }
+            }
+        }
+        // Font size: Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel.
+        let (bigger, smaller, reset, zoom) = ctx.input_mut(|i| {
+            let b = i.consume_key(Modifiers::CTRL, Key::Equals) || i.consume_key(Modifiers::CTRL, Key::Plus) || i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Equals);
+            (b, i.consume_key(Modifiers::CTRL, Key::Minus), i.consume_key(Modifiers::CTRL, Key::Num0), i.zoom_delta())
+        });
+        let old = self.settings.font_size;
+        let mut size = old;
+        if bigger {
+            size += 1.0;
+        }
+        if smaller {
+            size -= 1.0;
+        }
+        if reset {
+            size = 14.0;
+        }
+        if zoom != 1.0 {
+            size *= zoom;
+        }
+        self.settings.font_size = size.clamp(8.0, 32.0);
+        if self.settings.font_size != old && (bigger || smaller || reset) {
+            self.settings.save();
+        }
+        if zoom == 1.0 && self.zoom_pending {
+            self.zoom_pending = false;
+            self.settings.font_size = self.settings.font_size.round();
+            self.settings.save();
+        } else if zoom != 1.0 {
+            self.zoom_pending = true;
+        }
+        // Retry countdown: Esc cancels, Enter reconnects now (handled with the Reconnect button).
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            if t.retry_at.is_some() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                t.retry_at = None;
+                t.status = "reconnect cancelled".into();
+                t.write_note("90", "Auto-reconnect cancelled. Press Enter or click Reconnect to connect again.");
             }
         }
         let mut digit = None;
@@ -418,6 +517,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.heading("Sessions");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⚙").on_hover_text("Settings").clicked() {
+                        self.settings_open = !self.settings_open;
+                    }
                     if ui.button("➕").on_hover_text("New session").clicked() {
                         self.editor = Some(Editor::new(None, Profile::default()));
                     }
@@ -538,6 +640,7 @@ impl App {
         };
         let saved = if ed.profile.id.is_empty() { Vec::new() } else { self.vault.names(&ed.profile.id) };
         let mut forget = false;
+        let mut browse = false;
         egui::Window::new(if ed.index.is_some() { "Edit session" } else { "New session" })
             .open(&mut open)
             .collapsible(false)
@@ -591,7 +694,12 @@ impl App {
                                 ui.add(egui::TextEdit::singleline(&mut p.zone).hint_text("europe-west1-b"));
                                 ui.end_row();
                                 ui.label("Instance");
-                                ui.text_edit_singleline(&mut p.instance);
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut p.instance).desired_width(200.0));
+                                    if ui.button("Browse…").on_hover_text("Pick a project and VM from your Google Cloud account").clicked() {
+                                        browse = true;
+                                    }
+                                });
                                 ui.end_row();
                                 ui.label("gcloud account");
                                 egui::ComboBox::from_id_salt("account")
@@ -724,6 +832,10 @@ impl App {
                 });
             });
 
+        if browse {
+            let p = &self.editor.as_ref().unwrap().profile;
+            self.picker = Some(picker::Picker::new(self.rt.handle(), ctx, &p.account, &p.project));
+        }
         if forget {
             let id = self.editor.as_ref().unwrap().profile.id.clone();
             self.vault.forget_profile(&id);
@@ -768,7 +880,7 @@ impl App {
             if let Some(t) = self.tabs.get_mut(self.active).filter(|t| !t.is_tunnel()) {
                 let n = t.files.active_transfers();
                 let label = if n > 0 { format!("🗀 Files ({n} ⬍)") } else { "🗀 Files".to_string() };
-                if ui.selectable_label(t.files.open, label).on_hover_text("Remote file browser (Ctrl+Shift+F)").clicked() {
+                if ui.selectable_label(t.files.open, label).on_hover_text("Remote file browser (Ctrl+Shift+E)").clicked() {
                     t.files.open = !t.files.open;
                 }
                 ui.separator();
@@ -839,6 +951,98 @@ impl App {
             tab.files.open = true;
             tab.files.upload(dropped);
         }
+    }
+
+    fn picker_window(&mut self, ctx: &egui::Context) {
+        let Some(pk) = &mut self.picker else { return };
+        match pk.ui(ctx, self.rt.handle()) {
+            None => {}
+            Some(choice) => {
+                if let (Some((project, zone, instance)), Some(ed)) = (choice, &mut self.editor) {
+                    let p = &mut ed.profile;
+                    if p.name.trim().is_empty() {
+                        p.name = instance.clone();
+                    }
+                    p.project = project;
+                    p.zone = zone;
+                    p.instance = instance;
+                }
+                self.picker = None;
+            }
+        }
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let s = &mut self.settings;
+        egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("Appearance");
+                ui.horizontal(|ui| {
+                    for (v, label) in [("system", "System"), ("dark", "Dark"), ("light", "Light")] {
+                        changed |= ui.radio_value(&mut s.theme, v.to_string(), label).changed();
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Terminal colors");
+                egui::ComboBox::from_id_salt("scheme").selected_text(s.scheme.clone()).show_ui(ui, |ui| {
+                    for sc in &term::SCHEMES {
+                        changed |= ui.selectable_value(&mut s.scheme, sc.name.to_string(), sc.name).changed();
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Font size");
+                ui.horizontal(|ui| {
+                    changed |= ui.add(egui::Slider::new(&mut s.font_size, 8.0..=32.0).step_by(1.0)).changed();
+                    ui.weak("Ctrl+= / Ctrl+- / Ctrl+0, Ctrl+wheel");
+                });
+                ui.end_row();
+
+                ui.label("Connections");
+                changed |= ui.checkbox(&mut s.auto_reconnect, "Reconnect automatically when a connection drops").changed();
+                ui.end_row();
+
+                ui.label("Downloads");
+                ui.horizontal(|ui| {
+                    ui.label(s.download_dir.display().to_string());
+                    if ui.small_button("Change…").clicked() {
+                        if let Some(d) = rfd::FileDialog::new().set_directory(&s.download_dir).pick_folder() {
+                            s.download_dir = d;
+                            changed = true;
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+            ui.separator();
+            ui.weak(format!("Data folder: {}", profiles::data_dir().display()));
+        });
+        if changed {
+            self.settings.save();
+        }
+        if !open {
+            self.settings_open = false;
+        }
+    }
+
+    fn apply_theme(&mut self, ctx: &egui::Context) {
+        if self.applied_theme == self.settings.theme {
+            return;
+        }
+        self.applied_theme = self.settings.theme.clone();
+        // Ctrl+= etc. are terminal font size, not UI zoom.
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        ctx.set_theme(match self.settings.theme.as_str() {
+            "dark" => egui::ThemePreference::Dark,
+            "light" => egui::ThemePreference::Light,
+            _ => egui::ThemePreference::System,
+        });
     }
 
     fn modals(&mut self, ctx: &egui::Context) {
@@ -921,14 +1125,29 @@ impl eframe::App for App {
                 None => tracing::warn!("no profile named {name:?}"),
             }
         }
-        for t in &mut self.tabs {
-            t.pump();
+        self.apply_theme(ctx);
+        let mut due = Vec::new();
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            t.pump(self.settings.auto_reconnect);
             let ok = matches!(t.state, TabState::Connected) && !t.is_tunnel();
             t.files.tick(ok);
+            if let Some(at) = t.retry_at {
+                let now = Instant::now();
+                if at <= now {
+                    due.push(i);
+                } else {
+                    ctx.request_repaint_after(at - now);
+                }
+            }
+        }
+        for i in due {
+            self.reconnect(ctx, i);
         }
         self.shortcuts(ctx);
         self.sidebar(ctx);
         self.editor_window(ctx);
+        self.picker_window(ctx);
+        self.settings_window(ctx);
         self.modals(ctx);
         self.handle_drops(ctx);
 
@@ -955,12 +1174,12 @@ impl eframe::App for App {
                     });
                 }
                 None => {
-                    ui.weak("Double-click a session to connect. Ctrl+Tab switch · Ctrl+Shift+T duplicate · Ctrl+Shift+W close · Ctrl+Shift+F files");
+                    ui.weak("Double-click a session to connect. Ctrl+Tab switch · Ctrl+Shift+T duplicate · Ctrl+Shift+W close · Ctrl+Shift+E files · Ctrl+Shift+F find");
                 }
             });
         });
 
-        let modal_open = self.editor.is_some() || self.tabs.get(self.active).is_some_and(|t| t.prompt.is_some() || t.hostkey.is_some() || t.files.has_dialog());
+        let modal_open = self.editor.is_some() || self.picker.is_some() || self.tabs.get(self.active).is_some_and(|t| t.prompt.is_some() || t.hostkey.is_some() || t.files.has_dialog());
 
         egui::CentralPanel::default().frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill)).show(ctx, |ui| {
             if self.tabs.is_empty() {
@@ -982,6 +1201,15 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
                     reconnect = ui.button("⟳ Reconnect").clicked();
+                    let t = &mut self.tabs[active];
+                    if let Some(at) = t.retry_at {
+                        let left = at.saturating_duration_since(Instant::now()).as_secs() + 1;
+                        ui.weak(format!("automatic retry in {left}s ({}/{})", t.attempts, RETRY_DELAYS.len()));
+                        if ui.small_button("Cancel").clicked() {
+                            t.retry_at = None;
+                        }
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                    }
                 });
                 // Enter in a closed tab reconnects.
                 if !modal_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
@@ -1033,11 +1261,65 @@ impl eframe::App for App {
                 }
             }
 
+            // Find bar (Ctrl+Shift+F): Enter = older match, Shift+Enter = newer, Esc closes.
+            if let Some(f) = &mut tab.find {
+                let mut close = false;
+                let mut go: Option<bool> = None;
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label("🔍");
+                    let r = ui.add(egui::TextEdit::singleline(&mut f.query).hint_text("find in scrollback").desired_width(260.0));
+                    if std::mem::take(&mut f.focus) {
+                        r.request_focus();
+                    }
+                    if r.changed() {
+                        tab.term.clear_find();
+                        go = Some(true);
+                    }
+                    let (enter, shift, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
+                    if r.lost_focus() && enter {
+                        go = Some(!shift);
+                        r.request_focus();
+                    }
+                    if r.has_focus() && esc || r.lost_focus() && esc {
+                        close = true;
+                    }
+                    if ui.button("⏶").on_hover_text("Older (Enter)").clicked() {
+                        go = Some(true);
+                    }
+                    if ui.button("⏷").on_hover_text("Newer (Shift+Enter)").clicked() {
+                        go = Some(false);
+                    }
+                    match f.result {
+                        Some(term::FindResult::NotFound) if !f.query.is_empty() => {
+                            ui.colored_label(Color32::LIGHT_RED, "not found");
+                        }
+                        Some(term::FindResult::BadQuery) => {
+                            ui.colored_label(Color32::LIGHT_RED, "invalid");
+                        }
+                        _ => {}
+                    }
+                    if ui.small_button("✖").on_hover_text("Close (Esc)").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(backwards) = go {
+                    f.result = Some(tab.term.find(&f.query, backwards));
+                }
+                if close {
+                    tab.term.clear_find();
+                    tab.find = None;
+                    tab.want_focus = true;
+                }
+            }
+
             let focus = std::mem::take(&mut tab.want_focus) && !modal_open;
+            let scheme = term::scheme(&self.settings.scheme);
+            let style = term::Style { font_size: self.settings.font_size, scheme };
             let out = egui::Frame::none()
                 .inner_margin(egui::Margin::same(4.0))
-                .fill(Color32::from_rgb(0x16, 0x16, 0x18))
-                .show(ui, |ui| ui.push_id(tab.id, |ui| tab.term.ui(ui, focus)).inner)
+                .fill(scheme.background())
+                .show(ui, |ui| ui.push_id(tab.id, |ui| tab.term.ui(ui, focus, &style)).inner)
                 .inner;
             if !tunnel {
                 if let Some((cols, rows)) = out.resized {
@@ -1048,6 +1330,10 @@ impl eframe::App for App {
                 }
             }
         });
+
+        if self.tabs.iter().any(|t| t.want_focus) {
+            ctx.request_repaint();
+        }
 
         // Flush requests made by background tabs' panes (e.g. reconnect listings).
         for t in &mut self.tabs {

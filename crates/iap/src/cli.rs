@@ -6,6 +6,7 @@
 //!          Local forward, like `gcloud compute start-iap-tunnel`.
 //!   myssh iap --print-token [--account A]
 //!   myssh iap --accounts
+//!   myssh iap --list-projects | --list-instances [--project P]
 //!   myssh iap --register-key --instance VM [--project P] [--zone Z] [--key PATH] [--user NAME] [--dry-run]
 //!          Authorize a key for the VM like `gcloud compute ssh` (OS Login or ssh-keys metadata).
 
@@ -23,6 +24,8 @@ struct Args {
     listen: Option<String>,
     print_token: bool,
     accounts: bool,
+    list_instances: bool,
+    list_projects: bool,
     register_key: bool,
     dry_run: bool,
     key: Option<String>,
@@ -43,12 +46,15 @@ fn parse(argv: Vec<String>) -> Result<Args> {
             "--listen" => a.listen = Some(val()?),
             "--print-token" => a.print_token = true,
             "--accounts" => a.accounts = true,
+            "--list-instances" => a.list_instances = true,
+            "--list-projects" => a.list_projects = true,
             "--register-key" => a.register_key = true,
             "--dry-run" => a.dry_run = true,
             "--key" => a.key = Some(val()?),
             "--user" => a.user = Some(val()?),
             "-h" | "--help" => {
-                eprintln!("usage: myssh iap --instance VM [--project P] [--zone Z] [--port 22] [--account A] [--listen ADDR]\n       iapcat --print-token [--account A]\n       iapcat --accounts\n       iapcat --register-key --instance VM [--project P] [--zone Z] [--key PATH] [--user NAME] [--dry-run]");
+                eprintln!("usage: myssh iap --instance VM [--project P] [--zone Z] [--port 22] [--account A] [--listen ADDR]\n       myssh iap --print-token [--account A]\n       myssh iap --list-projects | --list-instances [--project P]
+       myssh iap --accounts\n       myssh iap --register-key --instance VM [--project P] [--zone Z] [--key PATH] [--user NAME] [--dry-run]");
                 std::process::exit(0);
             }
             other => return Err(anyhow!("unknown argument {other}")),
@@ -76,6 +82,19 @@ pub async fn run(argv: Vec<String>) -> Result<()> {
 
     if args.print_token {
         println!("{}", tokens.token().await?);
+        return Ok(());
+    }
+    if args.list_projects {
+        for (id, name) in crate::gce::Gce::new(&tokens).list_projects().await? {
+            println!("{id:40} {name}");
+        }
+        return Ok(());
+    }
+    if args.list_instances {
+        let project = args.project.clone().or_else(|| crate::read_gcloud_config().project).ok_or_else(|| anyhow!("--project required"))?;
+        for i in crate::gce::Gce::new(&tokens).list_instances(&project).await? {
+            println!("{:30} {:16} {:12} {:16} {}", i.name, i.zone, i.status, i.internal_ip, i.machine_type);
+        }
         return Ok(());
     }
 

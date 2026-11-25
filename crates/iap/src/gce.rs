@@ -41,6 +41,15 @@ pub fn default_metadata_username(account: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct InstanceInfo {
+    pub name: String,
+    pub zone: String,
+    pub status: String,
+    pub machine_type: String,
+    pub internal_ip: String,
+}
+
 pub struct Gce<'a> {
     tokens: &'a TokenProvider,
     http: reqwest::Client,
@@ -90,6 +99,64 @@ impl<'a> Gce<'a> {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         bail!("timed out waiting for metadata update")
+    }
+
+    /// All VMs in a project, every zone (compute.instances.list).
+    pub async fn list_instances(&self, project: &str) -> Result<Vec<InstanceInfo>> {
+        let mut out = Vec::new();
+        let mut page = String::new();
+        loop {
+            let mut url = format!(
+                "{COMPUTE}/projects/{project}/aggregated/instances?returnPartialSuccess=true&maxResults=500\
+                 &fields=nextPageToken,items/*/instances(name,zone,status,machineType,networkInterfaces/networkIP)"
+            );
+            if !page.is_empty() {
+                url += &format!("&pageToken={page}");
+            }
+            let v = self.call(reqwest::Method::GET, &url, None).await.context("listing instances (needs compute.instances.list)")?;
+            if let Some(items) = v["items"].as_object() {
+                for scope in items.values() {
+                    for i in scope["instances"].as_array().into_iter().flatten() {
+                        let last = |s: &Value| s.as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_string();
+                        out.push(InstanceInfo {
+                            name: i["name"].as_str().unwrap_or("").into(),
+                            zone: last(&i["zone"]),
+                            status: i["status"].as_str().unwrap_or("").into(),
+                            machine_type: last(&i["machineType"]),
+                            internal_ip: i["networkInterfaces"][0]["networkIP"].as_str().unwrap_or("").into(),
+                        });
+                    }
+                }
+            }
+            match v["nextPageToken"].as_str() {
+                Some(t) if !t.is_empty() => page = t.to_string(),
+                _ => break,
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    /// Active projects visible to the account: (project id, display name).
+    pub async fn list_projects(&self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        let mut page = String::new();
+        loop {
+            let mut url = "https://cloudresourcemanager.googleapis.com/v1/projects?filter=lifecycleState:ACTIVE&pageSize=500".to_string();
+            if !page.is_empty() {
+                url += &format!("&pageToken={page}");
+            }
+            let v = self.call(reqwest::Method::GET, &url, None).await.context("listing projects")?;
+            for p in v["projects"].as_array().into_iter().flatten() {
+                out.push((p["projectId"].as_str().unwrap_or("").to_string(), p["name"].as_str().unwrap_or("").to_string()));
+            }
+            match v["nextPageToken"].as_str() {
+                Some(t) if !t.is_empty() => page = t.to_string(),
+                _ => break,
+            }
+        }
+        out.sort();
+        Ok(out)
     }
 
     /// Decide how keys are delivered to this VM (read-only).
