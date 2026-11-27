@@ -192,6 +192,8 @@ pub struct Output {
     pub input: Vec<u8>,
     /// New size (cols, rows) if it changed.
     pub resized: Option<(u16, u16)>,
+    /// The widget has keyboard focus.
+    pub focused: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -295,31 +297,81 @@ impl Terminal {
         self.found = None;
     }
 
+    /// Visible screen as text (tests).
+    #[cfg(test)]
+    pub fn screen_text(&self) -> String {
+        let mut s = String::new();
+        let mut line = None;
+        for c in self.term.renderable_content().display_iter {
+            if line.is_some_and(|l| l != c.point.line) {
+                s.push('\n');
+            }
+            line = Some(c.point.line);
+            s.push(c.cell.c);
+        }
+        s
+    }
+
+    /// Size of one character cell in points.
+    pub fn cell_size(ui: &egui::Ui, font_size: f32) -> (f32, f32) {
+        let font = FontId::monospace(font_size);
+        // Measure the cell width from a laid-out run rather than a single glyph: text runs are painted
+        // as galleys whose per-glyph advance (after pixel rounding) can differ from `glyph_width`, which
+        // made text drift away from the grid used for selection/mouse hit-testing on long lines.
+        const PROBE: usize = 256;
+        ui.fonts(|f| {
+            let w = f.layout_no_wrap("M".repeat(PROBE), font.clone(), Color32::WHITE).size().x / PROBE as f32;
+            (if w > 0.0 { w } else { f.glyph_width(&font, 'M') }, f.row_height(&font))
+        })
+    }
+
+    /// Set the grid size; true if it changed.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
+        let (cols, rows) = (cols.max(2), rows.max(1));
+        if (cols, rows) == (self.cols, self.rows) {
+            return false;
+        }
+        self.cols = cols;
+        self.rows = rows;
+        self.term.resize(TermSize::new(cols as usize, rows as usize));
+        true
+    }
+
+    /// Fill the rest of `ui` and size the grid to fit.
     pub fn ui(&mut self, ui: &mut egui::Ui, focus: bool, style: &Style) -> Output {
+        let rect = ui.available_rect_before_wrap();
+        ui.advance_cursor_after_rect(rect);
+        let id = ui.id().with("terminal");
+        self.show(ui, rect, id, focus, style, None)
+    }
+
+    /// Draw into `rect`. `fixed` = grid size decided elsewhere (a tmux pane); otherwise it follows `rect`.
+    pub fn show(&mut self, ui: &mut egui::Ui, rect: Rect, id: egui::Id, focus: bool, style: &Style, fixed: Option<(u16, u16)>) -> Output {
         let mut out = Output::default();
         let font = FontId::monospace(style.font_size);
-        let (cw, ch) = ui.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
-
-        let rect = ui.available_rect_before_wrap();
-        let id = ui.id().with("terminal");
+        let (cw, ch) = Self::cell_size(ui, style.font_size);
         let resp = ui.interact(rect, id, Sense::click_and_drag());
-        ui.advance_cursor_after_rect(rect);
 
         if focus || resp.clicked() || resp.drag_started() || resp.secondary_clicked() {
             resp.request_focus();
         }
         ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true }));
         let has_focus = resp.has_focus();
+        out.focused = has_focus;
 
-        // Resize to fit.
-        let cols = ((rect.width() / cw).floor() as u16).max(2);
-        let rows = ((rect.height() / ch).floor() as u16).max(1);
-        if (cols, rows) != (self.cols, self.rows) {
-            self.cols = cols;
-            self.rows = rows;
-            self.term.resize(TermSize::new(cols as usize, rows as usize));
-            out.resized = Some((cols, rows));
+        match fixed {
+            Some((c, r)) => {
+                self.resize(c, r);
+            }
+            None => {
+                let cols = ((rect.width() / cw).floor() as u16).max(2);
+                let rows = ((rect.height() / ch).floor() as u16).max(1);
+                if self.resize(cols, rows) {
+                    out.resized = Some((cols, rows));
+                }
+            }
         }
+        let (cols, rows) = (self.cols, self.rows);
 
         let grid_cell = |pos: egui::Pos2| -> (usize, usize, f32) {
             let x = ((pos.x - rect.left()) / cw).max(0.0);
@@ -374,7 +426,8 @@ impl Terminal {
         if has_focus {
             self.handle_input(ui, &mut out.input);
         }
-        if resp.hovered() || has_focus {
+        // Side-by-side panes: only the one under the pointer scrolls.
+        if resp.hovered() || (has_focus && fixed.is_none()) {
             let wheel_cell = if mouse_mode { hover_cell.map(|(c, r, _)| (c, r)) } else { None };
             self.handle_scroll(ui, ch, mode, wheel_cell, &mut out.input);
         }

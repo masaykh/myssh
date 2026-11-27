@@ -12,6 +12,7 @@ mod files;
 mod forward;
 mod mux;
 mod scp;
+pub mod tmux_cc;
 pub use files::{basename, join, parent, EntryKind, FileEvent, FileReq, Job, RemoteEntry};
 pub use forward::{Forward, ForwardKind};
 pub use mux::{Mux, MuxSession};
@@ -71,6 +72,8 @@ pub struct ConnectSpec {
     pub forwards: Vec<Forward>,
     /// Run this instead of a login shell (e.g. a tmux attach command, see [`Mux::attach_command`]).
     pub command: Option<String>,
+    /// Allocate a pty (false for protocol streams such as tmux control mode).
+    pub pty: bool,
     pub secrets: Arc<dyn Secrets>,
     pub known_hosts: PathBuf,
     pub cols: u16,
@@ -86,7 +89,7 @@ pub enum Cmd {
     /// File browser / transfer request (opens SFTP on first use).
     Files(FileReq),
     /// Open another shell on this connection (duplicate tab), talking over the given channels.
-    NewShell { cmds: mpsc::UnboundedReceiver<Cmd>, events: std::sync::mpsc::Sender<Event>, wake: Wake, cols: u16, rows: u16, command: Option<String> },
+    NewShell { cmds: mpsc::UnboundedReceiver<Cmd>, events: std::sync::mpsc::Sender<Event>, wake: Wake, cols: u16, rows: u16, command: Option<String>, pty: bool },
     /// Run a command on this connection (no pty) and reply with its stdout.
     Run { command: String, reply: std::sync::mpsc::Sender<Result<String, String>> },
     Close,
@@ -226,6 +229,7 @@ struct ShellReq {
     cols: u16,
     rows: u16,
     command: Option<String>,
+    pty: bool,
 }
 
 async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter) -> Result<()> {
@@ -304,7 +308,7 @@ async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter
             let _ = done.send(());
         });
     };
-    start_shell(ShellReq { cmds, ev: ev.clone(), cols: spec.cols, rows: spec.rows, command: spec.command.clone() });
+    start_shell(ShellReq { cmds, ev: ev.clone(), cols: spec.cols, rows: spec.rows, command: spec.command.clone(), pty: spec.pty });
     let mut live = 1usize;
     while live > 0 {
         tokio::select! {
@@ -323,9 +327,11 @@ async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter
 }
 
 async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq) -> Result<()> {
-    let ShellReq { mut cmds, ev, cols, rows, command } = req;
+    let ShellReq { mut cmds, ev, cols, rows, command, pty } = req;
     let mut ch = handle.channel_open_session().await.context("opening shell channel")?;
-    ch.request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
+    if pty {
+        ch.request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
+    }
     match &command {
         Some(c) => ch.exec(false, c.as_str()).await?,
         None => ch.request_shell(false).await?,
@@ -343,7 +349,7 @@ async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq
             },
             cmd = cmds.recv() => match cmd {
                 Some(Cmd::Data(d)) => ch.data_bytes(d).await?,
-                Some(Cmd::Resize { cols, rows }) => ch.window_change(cols.into(), rows.into(), 0, 0).await?,
+                Some(Cmd::Resize { cols, rows }) => if pty { ch.window_change(cols.into(), rows.into(), 0, 0).await? },
                 Some(Cmd::Files(req)) => {
                     let tx = files_tx.get_or_insert_with(|| {
                         let (t, r) = mpsc::unbounded_channel();
@@ -352,10 +358,10 @@ async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq
                     });
                     let _ = tx.send(req);
                 }
-                Some(Cmd::NewShell { cmds, events, wake, cols, rows, command }) => {
+                Some(Cmd::NewShell { cmds, events, wake, cols, rows, command, pty }) => {
                     let new_ev = Emitter { tx: events, wake };
                     new_ev.send(Event::Connected { user: String::new() });
-                    let _ = ctl.send(ShellReq { cmds, ev: new_ev, cols, rows, command });
+                    let _ = ctl.send(ShellReq { cmds, ev: new_ev, cols, rows, command, pty });
                 }
                 Some(Cmd::Run { command, reply }) => {
                     let (h, wake) = (handle.clone(), ev.wake.clone());

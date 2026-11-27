@@ -9,6 +9,9 @@ pub enum Mux {
     None,
     Tmux,
     Screen,
+    /// tmux in control mode (`tmux -C`): windows and panes are drawn by myssh, see [`crate::tmux_cc`].
+    #[serde(rename = "tmux-native")]
+    TmuxNative,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +33,21 @@ impl Mux {
             Mux::None => "shell",
             Mux::Tmux => "tmux",
             Mux::Screen => "screen",
+            Mux::TmuxNative => "tmux (native)",
         }
+    }
+
+    /// The server-side program family: native tmux lists and kills the same sessions as tmux.
+    pub fn family(self) -> Mux {
+        match self {
+            Mux::TmuxNative => Mux::Tmux,
+            m => m,
+        }
+    }
+
+    /// Control-mode tab: no pty, the stream is the tmux protocol.
+    pub fn is_native(self) -> bool {
+        self == Mux::TmuxNative
     }
 
     /// Command for the session channel: attach to `name`, creating it if needed. Falls back to a
@@ -38,6 +55,15 @@ impl Mux {
     pub fn attach_command(self, name: &str) -> Option<String> {
         let (bin, cmd) = match self {
             Mux::None => return None,
+            // -u: UTF-8 even without a locale (no pty, so tmux cannot ask the terminal). Without tmux
+            // there is no shell to fall back to: the stream must stay protocol-only.
+            Mux::TmuxNative => {
+                return Some(format!(
+                    "if command -v tmux >/dev/null 2>&1; then exec tmux -u -C new-session -A -s {}; \
+                     else echo 'myssh: tmux is not installed on this host'; exit 127; fi",
+                    quote(name)
+                ))
+            }
             // -A: attach if it exists, else create.
             Mux::Tmux => ("tmux", format!("tmux new-session -A -s {}", quote(name))),
             // -x: share with other displays; -RR: reattach or create; -S names a new session.
@@ -51,16 +77,16 @@ impl Mux {
 
     /// Lists sessions; output is parsed by [`Mux::parse_list`]. Never fails (no server = empty).
     pub fn list_command(self) -> Option<&'static str> {
-        match self {
-            Mux::None => None,
+        match self.family() {
+            Mux::None | Mux::TmuxNative => None,
             Mux::Tmux => Some("tmux list-sessions -F '#{session_name}\t#{session_windows}\t#{session_attached}' 2>/dev/null; true"),
             Mux::Screen => Some("screen -ls 2>/dev/null; true"),
         }
     }
 
     pub fn kill_command(self, name: &str) -> Option<String> {
-        match self {
-            Mux::None => None,
+        match self.family() {
+            Mux::None | Mux::TmuxNative => None,
             Mux::Tmux => Some(format!("tmux kill-session -t {}", quote(&format!("={name}")))),
             Mux::Screen => Some(format!("screen -S {} -X quit", quote(name))),
         }
@@ -68,8 +94,8 @@ impl Mux {
 
     pub fn parse_list(self, out: &str) -> Vec<MuxSession> {
         let mut v = Vec::new();
-        match self {
-            Mux::None => {}
+        match self.family() {
+            Mux::None | Mux::TmuxNative => {}
             Mux::Tmux => {
                 for l in out.lines() {
                     let mut f = l.split('\t');
@@ -107,6 +133,8 @@ mod tests {
         assert!(Mux::None.attach_command("x").is_none());
         assert!(Mux::Screen.attach_command("main").unwrap().contains("screen -xRR -S 'main'"));
         assert_eq!(Mux::Tmux.kill_command("a").unwrap(), "tmux kill-session -t '=a'");
+        assert!(Mux::TmuxNative.attach_command("m").unwrap().contains("exec tmux -u -C new-session -A -s 'm'"));
+        assert_eq!(Mux::TmuxNative.kill_command("a"), Mux::Tmux.kill_command("a"));
     }
 
     #[test]

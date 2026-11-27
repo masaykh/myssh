@@ -5,6 +5,7 @@ mod files;
 mod profiles;
 mod picker;
 mod term;
+mod tmux;
 mod vault;
 
 use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, RichText};
@@ -116,6 +117,8 @@ struct Tab {
     /// tmux / screen session shown in this tab.
     mux: Mux,
     mux_name: String,
+    /// Native tmux (control mode) client; the console `term` then only shows connection notes.
+    cc: Option<tmux::TmuxView>,
     find: Option<FindUi>,
     /// Auto-reconnect bookkeeping.
     ever_connected: bool,
@@ -143,6 +146,31 @@ impl Tab {
         self.profile.kind == Kind::Tunnel
     }
 
+    /// Send queued tmux control commands.
+    fn flush_tmux(&mut self) {
+        if let Some(v) = &mut self.cc {
+            let c = v.take_commands();
+            if !c.is_empty() {
+                let _ = self.tx.send(Cmd::Data(c));
+            }
+        }
+    }
+
+    /// Native tmux view is showing (attached and connected).
+    fn tmux_shown(&self) -> bool {
+        matches!(self.state, TabState::Connected) && self.cc.as_ref().is_some_and(|v| v.attached())
+    }
+
+    /// The terminal that find and the size readout apply to: the focused tmux pane, else the console.
+    fn view_term(&mut self) -> &mut term::Terminal {
+        if matches!(self.state, TabState::Connected) {
+            if let Some(t) = self.cc.as_mut().filter(|v| v.attached()).and_then(|v| v.active_term_mut()) {
+                return t;
+            }
+        }
+        &mut self.term
+    }
+
     fn write_note(&mut self, color: &str, text: &str) {
         let line = format!("\x1b[{color}m{}\x1b[0m\r\n", text.replace('\n', "\r\n"));
         self.term.feed(line.as_bytes());
@@ -152,7 +180,16 @@ impl Tab {
     fn pump(&mut self, auto_reconnect: bool) {
         loop {
             match self.rx.try_recv() {
-                Ok(Event::Data(d)) => self.term.feed(&d),
+                Ok(Event::Data(d)) => match &mut self.cc {
+                    Some(v) => {
+                        v.feed(&d);
+                        for n in v.take_notes() {
+                            let color = if n.starts_with('⚠') { "33" } else { "36" };
+                            self.write_note(color, &n);
+                        }
+                    }
+                    None => self.term.feed(&d),
+                },
                 Ok(Event::Files(e)) => self.files.on_event(e),
                 Ok(Event::Status(s)) => {
                     self.write_note("90", &format!("• {s}"));
@@ -220,9 +257,11 @@ impl Tab {
             }
         }
         let replies = self.term.take_replies();
-        if !replies.is_empty() && !self.is_tunnel() {
+        // A native tmux channel carries tmux commands, never terminal bytes.
+        if !replies.is_empty() && !self.is_tunnel() && self.cc.is_none() {
             let _ = self.tx.send(Cmd::Data(replies));
         }
+        self.flush_tmux();
         if let Some(t) = self.term.take_title() {
             // Multiplexer tabs keep "profile · session" so they stay identifiable.
             if self.mux == Mux::None {
@@ -314,6 +353,10 @@ fn kind_badges(kind: Kind, mux: Mux, shared: bool, state_color: Color32) -> (Vec
             parts.push(RichText::new("🗐").color(Color32::from_rgb(0xe8, 0xa0, 0x40)));
             what.push_str("screen over ");
         }
+        Mux::TmuxNative => {
+            parts.push(RichText::new("⊞").color(Color32::from_rgb(0x4a, 0x90, 0xe2)));
+            what.push_str("native tmux (windows and panes drawn by myssh) over ");
+        }
         Mux::None => {}
     }
     what.push_str(transport);
@@ -366,6 +409,7 @@ impl App {
             use_agent: profile.use_agent,
             forwards: profile.forwards.clone(),
             command: mux.attach_command(mux_name),
+            pty: !mux.is_native(),
             secrets: self.vault.for_profile(&profile.id),
             known_hosts: profiles::data_dir().join("known_hosts"),
             cols: size.0,
@@ -392,6 +436,7 @@ impl App {
             files: files::FilePane::new(self.settings.show_hidden),
             forwards: Vec::new(),
             shared,
+            cc: mux.is_native().then(tmux::TmuxView::new),
             mux,
             mux_name,
             find: None,
@@ -453,7 +498,7 @@ impl App {
         }
         let (ctx_tx, crx) = tokio::sync::mpsc::unbounded_channel();
         let (etx, erx) = std::sync::mpsc::channel();
-        let cmd = Cmd::NewShell { cmds: crx, events: etx, wake: Self::wake(ctx), cols: size.0, rows: size.1, command: mux.attach_command(&name) };
+        let cmd = Cmd::NewShell { cmds: crx, events: etx, wake: Self::wake(ctx), cols: size.0, rows: size.1, command: mux.attach_command(&name), pty: !mux.is_native() };
         if src.tx.send(cmd).is_err() {
             let (tx, rx) = self.spawn_session(ctx, &profile, size, mux, &name);
             self.push_tab(profile, term, tx, rx, false, mux, name);
@@ -488,6 +533,7 @@ impl App {
         t.want_focus = true;
         t.shared = false;
         t.retry_at = None;
+        t.cc = t.mux.is_native().then(tmux::TmuxView::new);
     }
 
     fn close_tab(&mut self, i: usize) {
@@ -1015,6 +1061,8 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.radio_value(&mut p.mux, Mux::None, "none");
                                 ui.radio_value(&mut p.mux, Mux::Tmux, "⊞ tmux");
+                                ui.radio_value(&mut p.mux, Mux::TmuxNative, "⊞ tmux (native)")
+                                    .on_hover_text("tmux control mode: tmux windows become sub-tabs and panes are drawn by myssh, with local scrollback, selection and find");
                                 ui.radio_value(&mut p.mux, Mux::Screen, "🗐 screen");
                                 if p.mux != Mux::None {
                                     ui.add(egui::TextEdit::singleline(&mut p.mux_session).hint_text("main").desired_width(90.0))
@@ -1215,9 +1263,10 @@ impl App {
                     if !tunnel {
                         // The tab's own multiplexer first; both are offered for plain shells.
                         let muxes: &[Mux] = match tab_mux {
-                            Mux::Tmux => &[Mux::Tmux, Mux::Screen],
-                            Mux::Screen => &[Mux::Screen, Mux::Tmux],
-                            Mux::None => &[Mux::Tmux, Mux::Screen],
+                            Mux::Tmux => &[Mux::Tmux, Mux::TmuxNative, Mux::Screen],
+                            Mux::TmuxNative => &[Mux::TmuxNative, Mux::Tmux, Mux::Screen],
+                            Mux::Screen => &[Mux::Screen, Mux::Tmux, Mux::TmuxNative],
+                            Mux::None => &[Mux::Tmux, Mux::TmuxNative, Mux::Screen],
                         };
                         for &m in muxes {
                             if ui.add_enabled(connected, egui::Button::new(format!("{} sessions…", m.label()))).clicked() {
@@ -1490,7 +1539,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| match self.tabs.get(self.active) {
                 Some(t) => {
-                    let (c, r) = t.term.size();
+                    let (c, r) = if t.tmux_shown() { t.cc.as_ref().and_then(|v| v.size()).unwrap_or_default() } else { t.term.size() };
                     ui.label(t.profile.summary());
                     ui.separator();
                     ui.label(&t.status);
@@ -1590,7 +1639,12 @@ impl eframe::App for App {
                     }
                     files::Out::Shell(s) => {
                         if connected {
-                            let _ = tab.tx.send(Cmd::Data(s.into_bytes()));
+                            match &mut tab.cc {
+                                Some(v) => v.send_input(s.as_bytes()),
+                                None => {
+                                    let _ = tab.tx.send(Cmd::Data(s.into_bytes()));
+                                }
+                            }
                             tab.want_focus = true;
                         }
                     }
@@ -1598,6 +1652,7 @@ impl eframe::App for App {
             }
 
             // Find bar (Ctrl+Shift+F): Enter = older match, Shift+Enter = newer, Esc closes.
+            let (mut find_go, mut find_close) = (None, false);
             if let Some(f) = &mut tab.find {
                 let mut close = false;
                 let mut go: Option<bool> = None;
@@ -1609,7 +1664,6 @@ impl eframe::App for App {
                         r.request_focus();
                     }
                     if r.changed() {
-                        tab.term.clear_find();
                         go = Some(true);
                     }
                     let (enter, shift, esc) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift, i.key_pressed(Key::Escape)));
@@ -1639,30 +1693,47 @@ impl eframe::App for App {
                         close = true;
                     }
                 });
-                if let Some(backwards) = go {
-                    f.result = Some(tab.term.find(&f.query, backwards));
+                find_go = go.map(|b| (f.query.clone(), b));
+                find_close = close;
+            }
+            // Applied to the focused tmux pane in native tmux tabs.
+            if let Some((q, backwards)) = find_go {
+                let r = tab.view_term().find(&q, backwards);
+                if let Some(f) = &mut tab.find {
+                    f.result = Some(r);
                 }
-                if close {
-                    tab.term.clear_find();
-                    tab.find = None;
-                    tab.want_focus = true;
-                }
+            }
+            if find_close {
+                tab.view_term().clear_find();
+                tab.find = None;
+                tab.want_focus = true;
             }
 
             let focus = std::mem::take(&mut tab.want_focus) && !modal_open;
             let scheme = term::scheme(&self.settings.scheme);
             let style = term::Style { font_size: self.settings.font_size, scheme };
-            let out = egui::Frame::none()
-                .inner_margin(egui::Margin::same(4.0))
-                .fill(scheme.background())
-                .show(ui, |ui| ui.push_id(tab.id, |ui| tab.term.ui(ui, focus, &style)).inner)
-                .inner;
-            if !tunnel {
-                if let Some((cols, rows)) = out.resized {
-                    let _ = tab.tx.send(Cmd::Resize { cols, rows });
-                }
-                if !out.input.is_empty() && !modal_open && connected {
-                    let _ = tab.tx.send(Cmd::Data(out.input));
+            if tab.tmux_shown() {
+                // Native tmux: windows strip + panes. Input becomes send-keys commands inside the view.
+                let v = tab.cc.as_mut().unwrap();
+                egui::Frame::none()
+                    .inner_margin(egui::Margin::same(4.0))
+                    .fill(scheme.background())
+                    .show(ui, |ui| ui.push_id(tab.id, |ui| v.ui(ui, focus && !modal_open, &style)));
+                tab.flush_tmux();
+            } else {
+                let out = egui::Frame::none()
+                    .inner_margin(egui::Margin::same(4.0))
+                    .fill(scheme.background())
+                    .show(ui, |ui| ui.push_id(tab.id, |ui| tab.term.ui(ui, focus, &style)).inner)
+                    .inner;
+                // Native tmux tabs show this console only while connecting / after closing: never type into tmux's command stream.
+                if !tunnel && tab.cc.is_none() {
+                    if let Some((cols, rows)) = out.resized {
+                        let _ = tab.tx.send(Cmd::Resize { cols, rows });
+                    }
+                    if !out.input.is_empty() && !modal_open && connected {
+                        let _ = tab.tx.send(Cmd::Data(out.input));
+                    }
                 }
             }
         });

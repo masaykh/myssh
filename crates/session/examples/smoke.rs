@@ -55,6 +55,7 @@ fn main() {
         ],
         secrets: Arc::new(session::NoSecrets),
         command: None,
+        pty: true,
         known_hosts: kh,
         cols: 100,
         rows: 30,
@@ -99,7 +100,7 @@ fn main() {
                     // Second shell on the same connection.
                     let (t2, r2) = tokio::sync::mpsc::unbounded_channel();
                     let (e2, er2) = std::sync::mpsc::channel();
-                    tx.send(Cmd::NewShell { cmds: r2, events: e2, wake: Arc::new(|| {}), cols: 80, rows: 24, command: session::Mux::Tmux.attach_command("myssh-smoke") }).unwrap();
+                    tx.send(Cmd::NewShell { cmds: r2, events: e2, wake: Arc::new(|| {}), cols: 80, rows: 24, command: session::Mux::Tmux.attach_command("myssh-smoke"), pty: true }).unwrap();
                     let (rt2, rr2) = std::sync::mpsc::channel();
                     tx.send(Cmd::Run { command: "tmux -V; screen -v | head -1".into(), reply: rt2 }).unwrap();
                     std::thread::spawn(move || eprintln!("[run] {:?}", rr2.recv()));
