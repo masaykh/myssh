@@ -1202,15 +1202,20 @@ impl App {
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) -> Option<TabAction> {
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            if let Some(t) = self.tabs.get_mut(self.active).filter(|t| !t.is_tunnel()) {
-                let n = t.files.active_transfers();
-                let label = if n > 0 { format!("🗀 Files ({n} ⬍)") } else { "🗀 Files".to_string() };
-                if ui.selectable_label(t.files.open, label).on_hover_text("Remote file browser (Ctrl+Shift+E)").clicked() {
-                    t.files.open = !t.files.open;
-                }
-                ui.separator();
-            }
+        // Files toggle on the right (the panel opens on the right); tabs wrap in the space to its left.
+        let files_label = self.tabs.get(self.active).filter(|t| !t.is_tunnel()).map(|t| {
+            let n = t.files.active_transfers();
+            if n > 0 { format!("🗀 Files ({n} ⬍)") } else { "🗀 Files".to_string() }
+        });
+        ui.horizontal_top(|ui| {
+            let files_w = files_label.as_ref().map_or(0.0, |l| {
+                let font = egui::TextStyle::Button.resolve(ui.style());
+                let text_w = ui.fonts(|f| f.layout_no_wrap(l.clone(), font, Color32::WHITE).size().x);
+                text_w + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+            });
+            let tabs_w = (ui.available_width() - files_w).max(0.0);
+            ui.allocate_ui_with_layout(egui::vec2(tabs_w, 0.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
+            ui.set_min_width(tabs_w);
             for (i, t) in self.tabs.iter_mut().enumerate() {
                 // Keep icon, title and close button on one row: wrap before the tab if it will not fit.
                 {
@@ -1294,6 +1299,12 @@ impl App {
                     action = Some(TabAction::Close(i));
                 }
                 ui.separator();
+            }
+            });
+            if let (Some(label), Some(t)) = (files_label, self.tabs.get_mut(self.active)) {
+                if ui.selectable_label(t.files.open, label).on_hover_text("Remote file browser (Ctrl+Shift+E)").clicked() {
+                    t.files.open = !t.files.open;
+                }
             }
         });
         action
