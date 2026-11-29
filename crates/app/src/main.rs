@@ -1,7 +1,9 @@
 // GUI app in every build (no console window); `myssh iap …` attaches to the parent console itself.
 #![windows_subsystem = "windows"]
 
+mod emoji;
 mod files;
+mod fonts;
 mod profiles;
 mod picker;
 mod term;
@@ -70,7 +72,10 @@ fn run_gui(args: Vec<String>) -> anyhow::Result<()> {
             .with_min_inner_size([480.0, 320.0]),
         ..Default::default()
     };
-    eframe::run_native("myssh", options, Box::new(|_cc| Ok(Box::new(App::new(rt, args))))).map_err(|e| anyhow::anyhow!("{e}"))
+    eframe::run_native("myssh", options, Box::new(|cc| {
+        fonts::install(&cc.egui_ctx);
+        Ok(Box::new(App::new(rt, args)))
+    })).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 // ───────────────────────────── tabs ─────────────────────────────

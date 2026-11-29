@@ -329,6 +329,9 @@ async fn run(spec: ConnectSpec, cmds: mpsc::UnboundedReceiver<Cmd>, ev: &Emitter
 async fn shell(handle: Conn, ctl: mpsc::UnboundedSender<ShellReq>, req: ShellReq) -> Result<()> {
     let ShellReq { mut cmds, ev, cols, rows, command, pty } = req;
     let mut ch = handle.channel_open_session().await.context("opening shell channel")?;
+    // Ask for UTF-8 character handling (servers that don't AcceptEnv LC_* ignore it). Only LC_CTYPE, so the
+    // server's own language and formats stay.
+    let _ = ch.set_env(false, "LC_CTYPE", "C.UTF-8").await;
     if pty {
         ch.request_pty(false, "xterm-256color", cols.into(), rows.into(), 0, 0, &[]).await?;
     }

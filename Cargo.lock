@@ -2544,12 +2544,14 @@ dependencies = [
 name = "myssh"
 version = "0.1.0"
 dependencies = [
+ "ab_glyph_rasterizer",
  "alacritty_terminal",
  "anyhow",
  "arboard",
  "chrono",
  "eframe",
  "iap",
+ "png",
  "rfd",
  "serde",
  "session",
@@ -2557,6 +2559,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "ttf-parser",
  "windows-sys 0.59.0",
 ]
 

@@ -544,6 +544,8 @@ impl Terminal {
                         input.push(0x03); // Ctrl+C
                     }
                 }
+                // IME composition (CJK input methods, the Win+. emoji picker) delivers its result here.
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => input.extend_from_slice(t.as_bytes()),
                 egui::Event::Cut => input.push(0x18), // Ctrl+X
                 egui::Event::Paste(text) => self.paste(&text, input),
                 #[allow(unused_variables)]
@@ -649,7 +651,24 @@ impl Terminal {
                     s.extend(zw);
                 }
                 let r = cell_rect(line, col, width);
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, s, font.clone(), fg);
+                let ppp = ui.ctx().pixels_per_point();
+                let tex = if crate::emoji::wants_color(&s) {
+                    // Square box of the cell height, shrunk to fit narrow (width-1, e.g. "❤️") cells.
+                    let side = r.height().min(r.width());
+                    let px = (side * ppp).round() as u32;
+                    crate::emoji::texture(ui.ctx(), &s, px, px).map(|t| (t, side))
+                } else {
+                    None
+                };
+                match tex {
+                    Some((t, side)) => {
+                        let img = Rect::from_center_size(r.center(), vec2(side, side));
+                        painter.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    None => {
+                        painter.text(r.center(), egui::Align2::CENTER_CENTER, s, font.clone(), fg);
+                    }
+                }
                 if underline {
                     painter.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0_f32, fg));
                 }
@@ -666,6 +685,11 @@ impl Terminal {
 
         // Cursor.
         let cursor = content.cursor;
+        if focused {
+            // Enables the OS input method while the terminal has focus and places its candidate window.
+            let cursor_rect = point_to_viewport(content.display_offset, cursor.point).map_or(rect, |vp| cell_rect(vp.line, vp.column.0, 1));
+            ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect, cursor_rect }));
+        }
         if content.mode.contains(TermMode::SHOW_CURSOR) && cursor.shape != CursorShape::Hidden {
             if let Some(vp) = point_to_viewport(content.display_offset, cursor.point) {
                 let r = cell_rect(vp.line, vp.column.0, 1);
