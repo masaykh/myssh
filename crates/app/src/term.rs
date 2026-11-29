@@ -593,6 +593,15 @@ impl Terminal {
             underline: bool,
         }
         let mut runs: Vec<Run> = Vec::new();
+        struct Glyph {
+            line: usize,
+            col: usize,
+            width: usize,
+            text: String,
+            color: Color32,
+            underline: bool,
+        }
+        let mut glyphs: Vec<Glyph> = Vec::new();
         let selection = content.selection;
         let found = self.found.clone();
 
@@ -636,8 +645,10 @@ impl Terminal {
                 continue;
             }
             let underline = cell.flags.intersects(Flags::ALL_UNDERLINES);
-            // ASCII is batched into runs; anything else is placed in its own cell for exact alignment.
-            if cell.c.is_ascii() {
+            // ASCII is batched into runs; anything else (or ASCII with combining marks / a keycap) is placed
+            // in its own cells for exact alignment.
+            let zw = cell.zerowidth();
+            if cell.c.is_ascii() && zw.is_none() {
                 if let Some(r) = runs.last_mut() {
                     if r.line == line && r.col + r.text.len() == col && r.color == fg && r.underline == underline {
                         r.text.push(cell.c);
@@ -646,33 +657,58 @@ impl Terminal {
                 }
                 runs.push(Run { line, col, text: cell.c.to_string(), color: fg, underline });
             } else {
-                let mut s = cell.c.to_string();
-                if let Some(zw) = cell.zerowidth() {
-                    s.extend(zw);
+                let mut text = cell.c.to_string();
+                text.extend(zw.into_iter().flatten());
+                glyphs.push(Glyph { line, col, width, text, color: fg, underline });
+            }
+        }
+
+        // Multi-part emoji (ZWJ sequences, skin tones, flags) span several cells, as the remote side counts
+        // them; drawn as one picture over those cells when the emoji font joins them.
+        let ppp = ui.ctx().pixels_per_point();
+        let mut i = 0;
+        while i < glyphs.len() {
+            let mut j = i + 1;
+            let mut text = glyphs[i].text.clone();
+            while j < glyphs.len() && glyphs[j].line == glyphs[i].line && glyphs[j].col == glyphs[j - 1].col + glyphs[j - 1].width && joins(&text, &glyphs[j].text) {
+                text.push_str(&glyphs[j].text);
+                j += 1;
+            }
+            let (first, last) = (&glyphs[i], &glyphs[j - 1]);
+            let span = cell_rect(first.line, first.col, last.col + last.width - first.col);
+            let tex = if crate::emoji::wants_color(&text) {
+                crate::emoji::texture(ui.ctx(), &text, (span.width() * ppp).round() as u32, (span.height() * ppp).round() as u32)
+            } else {
+                None
+            };
+            let parts: &[Glyph] = &glyphs[i..j];
+            match tex {
+                Some(t) => {
+                    painter.image(t.id(), span, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
-                let r = cell_rect(line, col, width);
-                let ppp = ui.ctx().pixels_per_point();
-                let tex = if crate::emoji::wants_color(&s) {
-                    // Square box of the cell height, shrunk to fit narrow (width-1, e.g. "❤️") cells.
-                    let side = r.height().min(r.width());
-                    let px = (side * ppp).round() as u32;
-                    crate::emoji::texture(ui.ctx(), &s, px, px).map(|t| (t, side))
-                } else {
-                    None
-                };
-                match tex {
-                    Some((t, side)) => {
-                        let img = Rect::from_center_size(r.center(), vec2(side, side));
-                        painter.image(t.id(), img, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    }
-                    None => {
-                        painter.text(r.center(), egui::Align2::CENTER_CENTER, s, font.clone(), fg);
+                // Not joined: each part on its own (colour emoji where possible).
+                None if parts.len() > 1 => {
+                    for g in parts {
+                        let r = cell_rect(g.line, g.col, g.width);
+                        match crate::emoji::wants_color(&g.text).then(|| crate::emoji::texture(ui.ctx(), &g.text, (r.width() * ppp).round() as u32, (r.height() * ppp).round() as u32)).flatten() {
+                            Some(t) => {
+                                painter.image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            }
+                            None => {
+                                painter.text(r.center(), egui::Align2::CENTER_CENTER, g.text.trim_end_matches('\u{200D}'), font.clone(), g.color);
+                            }
+                        }
                     }
                 }
-                if underline {
-                    painter.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0_f32, fg));
+                None => {
+                    painter.text(span.center(), egui::Align2::CENTER_CENTER, &text, font.clone(), first.color);
                 }
             }
+            for g in parts.iter().filter(|g| g.underline) {
+                let r = cell_rect(g.line, g.col, g.width);
+                painter.hline(r.x_range(), r.bottom() - 1.0, Stroke::new(1.0_f32, g.color));
+            }
+            i = j;
         }
         for r in runs {
             let pos = pos2(rect.left() + r.col as f32 * cw, rect.top() + r.line as f32 * ch);
@@ -943,6 +979,40 @@ mod tests {
     }
 
     #[test]
+    fn emoji_sequences_group_across_cells() {
+        use alacritty_terminal::index::Line;
+        // Cell texts of row 0 as the painter sees them, then grouped with `joins`.
+        let groups = |s: &str| -> Vec<String> {
+            let mut t = Terminal::new();
+            t.feed(s.as_bytes());
+            let row = &t.term.grid()[Line(0)];
+            let mut cells: Vec<String> = Vec::new();
+            for c in 0..t.cols as usize {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) || cell.c == ' ' {
+                    continue;
+                }
+                let mut text = cell.c.to_string();
+                text.extend(cell.zerowidth().into_iter().flatten());
+                cells.push(text);
+            }
+            let mut out: Vec<String> = Vec::new();
+            for c in cells {
+                match out.last_mut() {
+                    Some(cur) if joins(cur, &c) => cur.push_str(&c),
+                    _ => out.push(c),
+                }
+            }
+            out
+        };
+        assert_eq!(groups("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"), ["\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"]);
+        assert_eq!(groups("\u{1F44D}\u{1F3FD}\u{1F44D}"), ["\u{1F44D}\u{1F3FD}", "\u{1F44D}"]);
+        assert_eq!(groups("\u{1F1FA}\u{1F1E6}\u{1F1F5}\u{1F1F1}"), ["\u{1F1FA}\u{1F1E6}", "\u{1F1F5}\u{1F1F1}"]);
+        assert_eq!(groups("1\u{FE0F}\u{20E3}"), ["1\u{FE0F}\u{20E3}"]);
+        assert_eq!(groups("e\u{301}"), ["e\u{301}"]);
+    }
+
+    #[test]
     fn find_in_scrollback() {
         let mut t = Terminal::new();
         for i in 0..200 {
@@ -954,4 +1024,13 @@ mod tests {
         assert_eq!(t.find("a.b(c", true), FindResult::NotFound); // special chars are literal
         assert_eq!(search_pattern("Ab.c"), "Ab\\.c");
     }
+}
+
+/// Whether the cell text `next` continues the emoji sequence `cur` (built from preceding cells).
+fn joins(cur: &str, next: &str) -> bool {
+    let regional = |c: char| ('\u{1F1E6}'..='\u{1F1FF}').contains(&c);
+    let Some(n) = next.chars().next() else { return false };
+    cur.ends_with('\u{200D}')
+        || ('\u{1F3FB}'..='\u{1F3FF}').contains(&n) // skin tone modifier
+        || (regional(n) && cur.chars().count() == 1 && cur.chars().all(regional)) // second half of a flag
 }

@@ -97,17 +97,145 @@ pub fn texture(ctx: &egui::Context, s: &str, w: u32, h: u32) -> Option<TextureHa
 
 fn render(font: &Font, s: &str, w: u32, h: u32) -> Option<ColorImage> {
     let face = Face::parse(font.data, font.index).ok()?;
-    let c = s.chars().next()?;
-    let gid = face.glyph_index(c)?;
-    if face.is_color_glyph(gid) {
-        return render_colr(&face, gid, w, h);
+    let glyphs = shape(&face, s)?;
+    if glyphs.iter().all(|g| face.is_color_glyph(*g)) {
+        return render_colr(&face, &glyphs, w, h);
     }
+    let [gid] = glyphs[..] else { return None };
     let ppem = w.max(h).min(u16::MAX as u32) as u16;
     let img = face.glyph_raster_image(gid, ppem)?;
     if img.format != RasterImageFormat::PNG {
         return None;
     }
     decode_png(img.data)
+}
+
+/// The glyphs the font draws for `s`. Multi-part sequences (ZWJ families and professions, skin tones,
+/// keycaps, flags) come out of GSUB as one ligature glyph, or (Segoe UI Emoji) as component glyphs meant to
+/// be drawn side by side. None unless every glyph is a colour one.
+fn shape(face: &Face, s: &str) -> Option<Vec<GlyphId>> {
+    let stripped: String = s.chars().filter(|c| !matches!(c, '\u{FE0E}' | '\u{FE0F}')).collect();
+    for text in [s, stripped.as_str()] {
+        let Some(mut glyphs) = text.chars().map(|c| face.glyph_index(c)).collect::<Option<Vec<_>>>() else { continue };
+        if glyphs.len() > 1 {
+            ligate(face, &mut glyphs);
+        }
+        let colour = |g: &GlyphId| face.is_color_glyph(*g) || face.glyph_raster_image(*g, 64).is_some();
+        if !glyphs.is_empty() && glyphs.iter().all(colour) {
+            return Some(glyphs);
+        }
+    }
+    None
+}
+
+/// Runs the `ccmp`, `liga` and `rlig` lookups over `glyphs`. A small GSUB engine: single, multiple, ligature
+/// and chained-context substitution, no lookup flags or mark skipping. That is what emoji fonts use to join
+/// their sequences; real text shaping (scripts, positioning) isn't needed here.
+fn ligate(face: &Face, glyphs: &mut Vec<GlyphId>) {
+    let Some(gsub) = face.tables().gsub else { return };
+    let wanted = [ttf_parser::Tag::from_bytes(b"ccmp"), ttf_parser::Tag::from_bytes(b"liga"), ttf_parser::Tag::from_bytes(b"rlig")];
+    let mut lookups: Vec<u16> = gsub.features.into_iter().filter(|f| wanted.contains(&f.tag)).flat_map(|f| f.lookup_indices).collect();
+    lookups.sort_unstable();
+    lookups.dedup();
+    for li in lookups {
+        let mut pos = 0;
+        while pos < glyphs.len() {
+            apply_lookup(&gsub, li, glyphs, pos, 0);
+            pos += 1;
+        }
+    }
+}
+
+/// Applies lookup `li` at `pos` (first matching subtable). Returns whether anything was substituted.
+fn apply_lookup(gsub: &ttf_parser::opentype_layout::LayoutTable, li: u16, g: &mut Vec<GlyphId>, pos: usize, depth: u8) -> bool {
+    use ttf_parser::gsub::{SingleSubstitution, SubstitutionSubtable as S};
+    use ttf_parser::opentype_layout::ChainedContextLookup as C;
+    let Some(lookup) = gsub.lookups.get(li) else { return false };
+    if pos >= g.len() || depth > 8 {
+        return false;
+    }
+    let cur = g[pos];
+    for si in 0..lookup.subtables.len() {
+        match lookup.subtables.get::<S>(si) {
+            Some(S::Single(SingleSubstitution::Format1 { coverage, delta })) => {
+                if coverage.get(cur).is_some() {
+                    g[pos] = GlyphId((cur.0 as i32 + delta as i32) as u16);
+                    return true;
+                }
+            }
+            Some(S::Single(SingleSubstitution::Format2 { coverage, substitutes })) => {
+                if let Some(s) = coverage.get(cur).and_then(|ci| substitutes.get(ci)) {
+                    g[pos] = s;
+                    return true;
+                }
+            }
+            Some(S::Multiple(sub)) => {
+                if let Some(seq) = sub.coverage.get(cur).and_then(|ci| sub.sequences.get(ci)) {
+                    g.splice(pos..=pos, seq.substitutes);
+                    return true;
+                }
+            }
+            Some(S::Ligature(sub)) => {
+                let Some(set) = sub.coverage.get(cur).and_then(|ci| sub.ligature_sets.get(ci)) else { continue };
+                for lig in set {
+                    let n = lig.components.len() as usize;
+                    if pos + n < g.len() && lig.components.into_iter().enumerate().all(|(k, c)| g[pos + 1 + k] == c) {
+                        g.splice(pos..=pos + n, [lig.glyph]);
+                        return true;
+                    }
+                }
+            }
+            Some(S::ChainContext(ctx)) => {
+                // Each format matches backtrack (before pos, nearest first), input (from pos) and lookahead
+                // (after the input); on a match its records apply nested lookups inside the input.
+                let at = |i: isize| -> Option<GlyphId> { usize::try_from(pos as isize + i).ok().and_then(|i| g.get(i).copied()) };
+                let records: Option<Vec<ttf_parser::opentype_layout::SequenceLookupRecord>> = match ctx {
+                    C::Format1 { coverage, sets } => coverage.get(cur).and_then(|ci| sets.get(ci)).and_then(|set| {
+                        set.into_iter().find_map(|r| {
+                            let n = r.input.len() as isize;
+                            let ok = r.backtrack.into_iter().enumerate().all(|(i, v)| at(-1 - i as isize) == Some(GlyphId(v)))
+                                && r.input.into_iter().enumerate().all(|(i, v)| at(1 + i as isize) == Some(GlyphId(v)))
+                                && r.lookahead.into_iter().enumerate().all(|(i, v)| at(1 + n + i as isize) == Some(GlyphId(v)));
+                            ok.then(|| r.lookups.into_iter().collect())
+                        })
+                    }),
+                    C::Format2 { coverage, backtrack_classes, input_classes, lookahead_classes, sets } => {
+                        coverage.get(cur).and_then(|_| sets.get(input_classes.get(cur))).and_then(|set| {
+                            set.into_iter().find_map(|r| {
+                                let n = r.input.len() as isize;
+                                let ok = r.backtrack.into_iter().enumerate().all(|(i, v)| at(-1 - i as isize).is_some_and(|x| backtrack_classes.get(x) == v))
+                                    && r.input.into_iter().enumerate().all(|(i, v)| at(1 + i as isize).is_some_and(|x| input_classes.get(x) == v))
+                                    && r.lookahead.into_iter().enumerate().all(|(i, v)| at(1 + n + i as isize).is_some_and(|x| lookahead_classes.get(x) == v));
+                                ok.then(|| r.lookups.into_iter().collect())
+                            })
+                        })
+                    }
+                    C::Format3 { coverage, backtrack_coverages, input_coverages, lookahead_coverages, lookups } => {
+                        let n = 1 + input_coverages.len() as isize; // `coverage` is the first input glyph
+                        let ok = coverage.get(cur).is_some()
+                            && backtrack_coverages.into_iter().enumerate().all(|(i, c)| at(-1 - i as isize).is_some_and(|x| c.get(x).is_some()))
+                            && input_coverages.into_iter().enumerate().all(|(i, c)| at(1 + i as isize).is_some_and(|x| c.get(x).is_some()))
+                            && lookahead_coverages.into_iter().enumerate().all(|(i, c)| at(n + i as isize).is_some_and(|x| c.get(x).is_some()));
+                        ok.then(|| lookups.into_iter().collect())
+                    }
+                };
+                let Some(records) = records else { continue };
+                // Indices refer to the input as matched; shift later ones when a nested lookup changes the length.
+                let mut shift: isize = 0;
+                for r in records {
+                    let before = g.len() as isize;
+                    let p = pos as isize + r.sequence_index as isize + shift;
+                    if p >= 0 {
+                        apply_lookup(gsub, r.lookup_list_index, g, p as usize, depth + 1);
+                    }
+                    shift += g.len() as isize - before;
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn decode_png(data: &[u8]) -> Option<ColorImage> {
@@ -157,6 +285,8 @@ impl Mat {
 /// Rasterises outlines (in glyph space) to a coverage mask in pixel space.
 struct Outline<'r> {
     m: Mat,
+    w: f32,
+    h: f32,
     r: &'r mut Rasterizer,
     start: RPoint,
     last: RPoint,
@@ -165,7 +295,9 @@ struct Outline<'r> {
 impl Outline<'_> {
     fn p(&self, x: f32, y: f32) -> RPoint {
         let (x, y) = self.m.apply(x, y);
-        point(x, y)
+        // Off-canvas parts only shift coverage horizontally, so clamping keeps the result and stops the
+        // rasterizer from indexing (and overflowing) outside its buffer.
+        point(x.clamp(0.0, self.w), y.clamp(0.0, self.h))
     }
 }
 
@@ -218,7 +350,7 @@ impl<'a> Canvas<'a, '_> {
 
     fn mask(&self, draw: impl FnOnce(&mut Outline)) -> Vec<f32> {
         let mut r = Rasterizer::new(self.w, self.h);
-        let mut o = Outline { m: self.ctm(), r: &mut r, start: point(0.0, 0.0), last: point(0.0, 0.0) };
+        let mut o = Outline { m: self.ctm(), w: self.w as f32, h: self.h as f32, r: &mut r, start: point(0.0, 0.0), last: point(0.0, 0.0) };
         draw(&mut o);
         let mut mask = vec![0.0; self.w * self.h];
         r.for_each_pixel(|i, a| mask[i] = a.min(1.0));
@@ -409,18 +541,35 @@ impl<'a> Painter<'a> for Canvas<'a, '_> {
     }
 }
 
-fn render_colr(face: &Face, gid: GlyphId, w: u32, h: u32) -> Option<ColorImage> {
+fn render_colr(face: &Face, glyphs: &[GlyphId], w: u32, h: u32) -> Option<ColorImage> {
     let (w, h) = (w as usize, h as usize);
-    // Fit the glyph's advance × (ascender − descender) box into w×h, centred, y pointing down.
-    let adv = face.glyph_hor_advance(gid).map_or(face.units_per_em() as f32, |a| a as f32).max(1.0);
-    let (asc, desc) = (face.ascender() as f32, face.descender() as f32);
-    let em_h = (asc - desc).max(1.0);
-    let s = (w as f32 / adv).min(h as f32 / em_h);
-    let ox = (w as f32 - adv * s) / 2.0;
-    let oy = (h as f32 - em_h * s) / 2.0 + asc * s;
-    let base = Mat([s, 0.0, 0.0, -s, ox, oy]);
-    let mut canvas = Canvas { face, w, h, base, transforms: Vec::new(), clips: Vec::new(), outline: None, px: vec![[0.0; 4]; w * h] };
-    face.paint_color_glyph(gid, 0, RgbaColor::new(0, 0, 0, 255), &mut canvas)?;
+    // Glyphs sit at their pen positions; the box to fit is the union of the advances × ascender..descender
+    // and every glyph's clip box (emoji art and family components reach past the ascender).
+    let advance = |g: GlyphId| face.glyph_hor_advance(g).map_or(face.units_per_em() as f32, |a| a as f32);
+    let (mut x0, mut x1, mut y0, mut y1) = (0.0f32, 0.0f32, face.descender() as f32, face.ascender() as f32);
+    let mut pens = Vec::with_capacity(glyphs.len());
+    let mut pen = 0.0;
+    for g in glyphs {
+        pens.push(pen);
+        let b = face.tables().colr.and_then(|c| c.clip_box(*g, &[])).or_else(|| {
+            face.glyph_bounding_box(*g).map(|r| ttf_parser::RectF { x_min: r.x_min as f32, y_min: r.y_min as f32, x_max: r.x_max as f32, y_max: r.y_max as f32 })
+        });
+        if let Some(b) = b {
+            (x0, x1, y0, y1) = (x0.min(pen + b.x_min), x1.max(pen + b.x_max), y0.min(b.y_min), y1.max(b.y_max));
+        }
+        pen += advance(*g);
+        x1 = x1.max(pen);
+    }
+    let (bw, bh) = ((x1 - x0).max(1.0), (y1 - y0).max(1.0));
+    let s = (w as f32 / bw).min(h as f32 / bh);
+    let ox = (w as f32 - bw * s) / 2.0 - x0 * s;
+    let oy = (h as f32 - bh * s) / 2.0 + y1 * s;
+    let mut canvas = Canvas { face, w, h, base: Mat([s, 0.0, 0.0, -s, ox, oy]), transforms: Vec::new(), clips: Vec::new(), outline: None, px: vec![[0.0; 4]; w * h] };
+    for (g, pen) in glyphs.iter().zip(pens) {
+        canvas.base = Mat([s, 0.0, 0.0, -s, ox + pen * s, oy]);
+        canvas.outline = None;
+        face.paint_color_glyph(*g, 0, RgbaColor::new(0, 0, 0, 255), &mut canvas)?;
+    }
     let pixels = canvas
         .px
         .iter()
@@ -453,7 +602,7 @@ mod tests {
             eprintln!("no colour emoji font on this system");
             return;
         };
-        let list = ["😀", "😂", "🥰", "😎", "🤔", "🚀", "❤\u{FE0F}", "👍", "🎉", "☕", "🔥", "🐧", "🌍", "🍕", "✅", "❌"];
+        let list = ["😀", "😂", "🥰", "😎", "🤔", "🚀", "❤\u{FE0F}", "👍", "🎉", "☕", "🔥", "🐧", "🌍", "🍕", "✅", "❌", "👨\u{200D}👩\u{200D}👧", "🧑\u{200D}💻", "👍🏽","🏳\u{FE0F}\u{200D}🌈", "1\u{FE0F}\u{20E3}"];
         let n = 64;
         let mut sheet = vec![0u8; list.len() * n * n * 4];
         for (k, s) in list.iter().enumerate() {
